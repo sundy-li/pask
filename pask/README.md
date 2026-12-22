@@ -90,13 +90,16 @@ On macOS the Alt keys need Option set to send Esc+ (iTerm2: Profiles → Keys; T
 ## Logging in
 
 ```bash
-pask login kimi      # also: glm, metaso, kagi
-pask logout kimi     # forget the saved session
+pask login kimi                 # also: glm, metaso, kagi
+pask login glm --browser edge   # pick the browser: chrome, edge, chromium, or a path
+pask logout kimi                # forget the saved session
 ```
 
 `pask login <channel>` opens a Chrome, Edge or Chromium window on the site and waits while you log in there yourself (QR code, SMS, captcha: whatever the site asks). Once the site's cookies or localStorage show a login, pask saves them, closes the window, and exits. Ctrl-C, closing the window, or 15 minutes without a login cancels it.
 
-The window uses pask's own browser profile in `~/.config/pask/browser`, apart from your everyday browser. That profile keeps the login, so running `pask login` again after a session expires usually finishes on its own. Sessions are saved in `~/.config/pask/sessions/<channel>.json` (mode 600) and are never printed.
+pask opens the first of: `--browser`, `[browser] path`, your system default browser when it is Chrome, Edge or Chromium, and the first of those installed. If a site's captcha misbehaves in one browser, try another with `--browser`.
+
+The window uses pask's own browser profile (`~/.config/pask/browser` for Chrome, `browser-edge` / `browser-chromium` for the others), apart from your everyday profile, so your own browser keeps running. pask reads the site's cookies from the browser while you log in, and touches the page itself (for localStorage) only once the cookies show a login. That profile keeps the login, so running `pask login` again after a session expires usually finishes on its own. Sessions are saved in `~/.config/pask/sessions/<channel>.json` (mode 600) and are never printed.
 
 | Channel | Logged in when | Saved |
 |---|---|---|
@@ -105,7 +108,7 @@ The window uses pask's own browser profile in `~/.config/pask/browser`, apart fr
 | `metaso` | cookies `uid` and `sid` are set | all metaso.cn cookies; they are used before `[metaso] cookie` |
 | `kagi` | cookie `kagi_session` is set | all kagi.com cookies; `kagi_session` is used before `[kagi] session` |
 
-pask finds the browser in `/Applications` (Chrome, then Edge, then Chromium) or on `PATH`; set `[browser] path` to pick one. Logging in drives a site's web API with your account, which its terms may not allow; use an account you are fine with.
+Logging in drives a site's web API with your account, which its terms may not allow; use an account you are fine with.
 
 ## Config file
 
@@ -125,7 +128,8 @@ session = "..."
 cookie = "..."
 
 [browser]
-# The browser `pask login` opens. Default: Chrome, Edge or Chromium, the first found.
+# The browser `pask login` opens. Default: the system default browser when it is
+# Chrome, Edge or Chromium, else the first of those installed. `--browser` overrides it.
 path = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
 ```
 
@@ -137,7 +141,7 @@ Everything pask keeps lives in `~/.config/pask/`:
 |---|---|
 | `config.toml` | the config file above, written by you |
 | `sessions/<channel>.json` | logins saved by `pask login` (mode 600) |
-| `browser/` | the browser profile `pask login` uses |
+| `browser/`, `browser-edge/`, … | the browser profiles `pask login` uses, one per browser |
 | `metaso_tid`, `chatglm_device_id` | visitor ids, made on first use the way each site's page makes them |
 
 ## Output formats

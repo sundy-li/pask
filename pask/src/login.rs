@@ -1,8 +1,8 @@
 //! `pask login <channel>`: opens a browser window on the site's login page, waits for the
 //! user to log in, and saves the session for the channel.
 //!
-//! The browser runs with pask's own profile (`~/.config/pask/browser`), apart from the
-//! user's everyday browser, and with the Chrome DevTools Protocol on a local port. pask
+//! The browser (the system default when it is Chrome, Edge or Chromium) runs with pask's
+//! own profile (`~/.config/pask/browser*`), apart from the user's everyday profile, and with the Chrome DevTools Protocol on a local port. pask
 //! reads the site's cookies and localStorage over CDP once they show a login, saves them in
 //! `sessions/<channel>.json`, and closes the window. The profile keeps the login, so a
 //! later `pask login` for an expired session often finishes without typing anything.
@@ -106,14 +106,16 @@ pub fn hint(ch: Channel) -> String {
     format!("run `pask login {}` to log in (opens {url})", ch.id())
 }
 
-/// Runs `pask login <ch>`.
-pub async fn login(ch: Channel, browser: Option<&Path>) -> Result<()> {
+/// Runs `pask login <ch>`. `flag` is `--browser` (a name or a path), `configured` is
+/// `[browser] path`.
+pub async fn login(ch: Channel, flag: Option<&str>, configured: Option<&Path>) -> Result<()> {
     let Some(site) = site(ch) else {
         bail!("{} needs no login", ch.label());
     };
-    let exe = find_browser(browser)?;
-    let profile = config::dir().join("browser");
+    let exe = find_browser(flag, configured)?;
+    let profile = config::dir().join(profile_dir(&exe));
     config::create_private_dir(&profile)?;
+    eprintln!("pask: opening {}", exe.display());
     let mut window = Window::open(&exe, &profile, site.url)?;
     eprintln!(
         "pask: log in to {} in the browser window that just opened ({}). Waiting… (Ctrl-C to cancel)",
@@ -150,11 +152,14 @@ async fn wait_for_login(w: &mut Window, site: &Site) -> Result<Session> {
         if Instant::now() > deadline {
             bail!("gave up waiting for the login after 15 minutes");
         }
+        // Cookies come from the browser itself; reading localStorage means attaching to the
+        // page, so wait with that until the cookies show a login (captchas may notice it).
         let cookies = w.cdp.cookies(site.domain).await?;
-        let storage = if site.storage.is_empty() { Default::default() } else { w.cdp.storage(site).await? };
-        let has_cookies = site.need_cookies.iter().all(|n| cookies.iter().any(|(k, v)| k == n && !v.is_empty()));
+        let has_cookies = site.need_cookies.iter().all(|n| cookies.iter().any(|(k, v)| k == n && !v.is_empty()))
+            && (site.logged_in)(&cookies);
+        let storage = if site.storage.is_empty() || !has_cookies { Default::default() } else { w.cdp.storage(site).await? };
         let has_storage = site.need_storage.iter().all(|k| storage.get(*k).is_some_and(|v| !v.is_empty()));
-        if has_cookies && has_storage && (site.logged_in)(&cookies) {
+        if has_cookies && has_storage {
             let cookie = cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
             let saved_at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             return Ok(Session { cookie, storage, saved_at });
@@ -163,38 +168,86 @@ async fn wait_for_login(w: &mut Window, site: &Site) -> Result<Session> {
     }
 }
 
-/// Chrome, Edge or Chromium: `configured`, or the first one installed.
-fn find_browser(configured: Option<&Path>) -> Result<PathBuf> {
+/// Browsers `pask login` can drive: name, macOS bundle id, app path, Linux command names.
+const BROWSERS: [(&str, &str, &str, &[&str]); 3] = [
+    ("chrome", "com.google.chrome", "Google Chrome.app/Contents/MacOS/Google Chrome", &["google-chrome", "google-chrome-stable"]),
+    ("edge", "com.microsoft.edgemac", "Microsoft Edge.app/Contents/MacOS/Microsoft Edge", &["microsoft-edge", "microsoft-edge-stable"]),
+    ("chromium", "org.chromium.chromium", "Chromium.app/Contents/MacOS/Chromium", &["chromium", "chromium-browser"]),
+];
+
+/// The browser to open, the first of: `--browser` (a name from [`BROWSERS`] or a path),
+/// `[browser] path`, the system default browser when it is one of [`BROWSERS`], and the
+/// first of [`BROWSERS`] installed.
+fn find_browser(flag: Option<&str>, configured: Option<&Path>) -> Result<PathBuf> {
+    if let Some(f) = flag {
+        if let Some(b) = BROWSERS.iter().find(|b| b.0.eq_ignore_ascii_case(f)) {
+            return installed(b).ok_or_else(|| anyhow!("{} is not installed", b.0));
+        }
+        let p = PathBuf::from(f);
+        if p.exists() {
+            return Ok(p);
+        }
+        bail!("--browser {f}: not chrome, edge, chromium or an existing path");
+    }
     if let Some(p) = configured {
         if p.exists() {
             return Ok(p.to_path_buf());
         }
         bail!("[browser] path {} does not exist", p.display());
     }
+    if let Some(id) = default_browser_id()
+        && let Some(b) = BROWSERS.iter().find(|b| b.1 == id)
+        && let Some(p) = installed(b)
+    {
+        return Ok(p);
+    }
+    BROWSERS
+        .iter()
+        .find_map(installed)
+        .ok_or_else(|| anyhow!("no Chrome, Edge or Chromium found; pass --browser or set [browser] path"))
+}
+
+fn installed(b: &(&str, &str, &str, &[&str])) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
-    let apps = [
-        "Google Chrome.app/Contents/MacOS/Google Chrome",
-        "Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
-        "Chromium.app/Contents/MacOS/Chromium",
-    ];
     for base in [PathBuf::from("/Applications"), home.join("Applications")] {
-        for app in apps {
-            let p = base.join(app);
-            if p.exists() {
-                return Ok(p);
-            }
+        let p = base.join(b.2);
+        if p.exists() {
+            return Some(p);
         }
     }
-    let names = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge"];
-    for dir in std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default()) {
-        for n in names {
-            let p = dir.join(n);
-            if p.is_file() {
-                return Ok(p);
-            }
-        }
-    }
-    bail!("no Chrome, Edge or Chromium found; set [browser] path in the config file")
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    std::env::split_paths(&path).flat_map(|d| b.3.iter().map(move |n| d.join(n))).find(|p| p.is_file())
+}
+
+/// The bundle id of the macOS default browser (the `https` handler), lowercased.
+fn default_browser_id() -> Option<String> {
+    let home = std::env::var_os("HOME").map(PathBuf::from)?;
+    let plist = home.join("Library/Preferences/com.apple.LaunchServices/com.apple.launchservices.secure.plist");
+    let out = Command::new("plutil").args(["-convert", "json", "-o", "-"]).arg(plist).output().ok()?;
+    https_handler(&serde_json::from_slice(&out.stdout).ok()?)
+}
+
+fn https_handler(launch_services: &Value) -> Option<String> {
+    launch_services["LSHandlers"]
+        .as_array()?
+        .iter()
+        .find(|h| h["LSHandlerURLScheme"] == "https")?["LSHandlerRoleAll"]
+        .as_str()
+        .map(str::to_ascii_lowercase)
+}
+
+/// pask's profile directory for `exe`. Chrome keeps the original `browser`; other browsers
+/// get their own, since Chrome and Edge must not share a profile.
+fn profile_dir(exe: &Path) -> String {
+    let path = exe.to_string_lossy().to_ascii_lowercase();
+    let name = BROWSERS
+        .iter()
+        .find(|b| path.ends_with(&b.2.to_ascii_lowercase()) || b.3.iter().any(|n| path.ends_with(&format!("/{n}"))))
+        .map_or_else(
+            || exe.file_stem().map_or_else(|| "other".into(), |s| s.to_string_lossy().to_ascii_lowercase().replace(' ', "-")),
+            |b| b.0.to_string(),
+        );
+    if name == "chrome" { "browser".into() } else { format!("browser-{name}") }
 }
 
 /// A browser process with pask's profile, and a CDP connection to it.
@@ -390,6 +443,22 @@ mod tests {
             assert!(hint(ch).contains(&format!("pask login {}", ch.id())));
         }
         assert!(site(Channel::Qq).is_none());
+    }
+
+    #[test]
+    fn picks_profiles_and_the_default_browser() {
+        let edge = Path::new("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
+        assert_eq!(profile_dir(edge), "browser-edge");
+        assert_eq!(profile_dir(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")), "browser");
+        assert_eq!(profile_dir(Path::new("/usr/bin/chromium-browser")), "browser-chromium");
+        assert_eq!(profile_dir(Path::new("/opt/Brave Browser")), "browser-brave-browser");
+        let ls = json!({"LSHandlers": [
+            {"LSHandlerURLScheme": "mailto", "LSHandlerRoleAll": "com.apple.mail"},
+            {"LSHandlerURLScheme": "https", "LSHandlerRoleAll": "com.microsoft.EdgeMac"},
+        ]});
+        assert_eq!(https_handler(&ls).as_deref(), Some("com.microsoft.edgemac"));
+        assert_eq!(https_handler(&json!({})), None);
+        assert!(find_browser(Some("netscape"), None).is_err());
     }
 
     #[test]

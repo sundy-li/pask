@@ -119,6 +119,10 @@ enum Command {
     Login {
         #[arg(value_enum)]
         channel: Channel,
+        /// Browser to open: chrome, edge, chromium, or a path. Default: `[browser] path`,
+        /// else the system default browser when it is one of those, else the first installed.
+        #[arg(long, value_name = "NAME|PATH")]
+        browser: Option<String>,
     },
     /// Forget the session `pask login` saved for a channel.
     Logout {
@@ -133,9 +137,9 @@ const HELP: &str = "commands: /new  start a new conversation   /exit  quit (or C
 async fn main() -> Result<()> {
     let cli = Cli::parse();
     match &cli.command {
-        Some(Command::Login { channel }) => {
+        Some(Command::Login { channel, browser }) => {
             let (cfg, _) = config::load(cli.config.as_deref())?;
-            return login::login(*channel, cfg.browser.path.as_deref()).await;
+            return login::login(*channel, browser.as_deref(), cfg.browser.path.as_deref()).await;
         }
         Some(Command::Logout { channel }) => return login::logout(*channel),
         None => {}
