@@ -1,0 +1,287 @@
+# pask
+
+pask asks several web AI search engines the same question at once and shows their answers side by side, as a multi-turn chat in the terminal. It talks to each site's own web API over plain HTTP; no browser runs while you chat.
+
+| Channel | Site | Web search | Login |
+|---|---|---|---|
+| `qq` | 元宝搜索 AI 模式, https://so.qq.com/ | yes | none |
+| `metaso` | 秘塔 AI 搜索, https://metaso.cn/ | yes | none for a few answers; `pask login metaso` for more |
+| `glm` | 智谱清言, https://chatglm.cn/ | yes | none (guest) |
+| `kimi` | Kimi, https://www.kimi.com/ | yes | `pask login kimi` |
+| `kagi` | Kagi Quick Answer, follow-ups in Kagi Assistant | yes | `pask login kagi`, or a `kagi_session` cookie |
+
+Without `-c` and without `channels` in the config file, pask asks `qq` and `metaso`.
+
+## Install
+
+```bash
+cargo install --path .        # puts pask in ~/.cargo/bin
+```
+
+Or build it with `cargo build --release` and run `./target/release/pask`.
+
+## Quick start
+
+```bash
+pask                                        # TUI with an empty input box
+pask -q 'Rust 的所有权是什么'                  # TUI, first question already asked
+echo '解读一下 Rust 的 owner 机制' | pask      # the same, question from stdin
+pask -c glm,kimi -q '什么是 RAII'             # only these channels
+pask login kimi                             # log in once for a channel that needs it
+pask -o json -q '1+1=?' | jq -c 'select(.type == "answer")'   # one JSON event per line
+```
+
+Every channel gets each question at the same time. All questions in a run belong to the same conversation on every channel, so follow-ups like "举个例子" keep the context.
+
+## Asking questions
+
+The first question comes from `-q`. Without `-q`, when stdin is not a terminal, the whole of stdin is the first question (it may span several lines). Without either, pask starts at an empty prompt.
+
+pask picks one of two views:
+
+- **TUI** when stdout is a terminal, unless `--no-tui` or a JSON `-o` is given. With stdin piped, keys are read from the terminal (`/dev/tty`), so `echo question | pask` still opens the TUI.
+- **Line mode** otherwise, for example `pask -q ... | jq`. It prints answers in the `-o` format and reads follow-up questions one per line: from stdin when it is piped and `-q` is given, or else from the prompt.
+
+These commands work in both views:
+
+| Input | Effect |
+|---|---|
+| `/new` | start a new conversation on every channel |
+| `/exit`, Ctrl-D on an empty line | quit |
+| Ctrl-C while answering | stop the answers still coming |
+| `/help` | show the commands |
+
+A channel that cannot connect (not logged in, network error) still gets its column or its `error` event, and answers every question with the reason, such as ``not logged in to Kimi; run `pask login kimi` to log in (opens https://www.kimi.com/)``.
+
+## TUI
+
+The TUI shows one column per channel side by side, with an input box below for follow-ups. Answers stream into their columns as they arrive; with `-o text`, each answer shows only when it is complete.
+
+Each column title shows the channel's state and its timing for the latest question, for example `元宝 ✓ ⚡5.6s ⌛7.4s`:
+
+- `…` answering, `✓` done, `✗` error, `■` stopped
+- `⚡` time to the first piece of answer text
+- `⌛` total time; it counts up while the channel answers and stops when it finishes
+
+| Key | Effect |
+|---|---|
+| Enter | send the question to every channel (while answering, wait or press Ctrl-C first) |
+| Mouse wheel | scroll the column under the pointer |
+| Click, Tab, Shift-Tab | focus a column |
+| ↑ ↓, PgUp PgDn | scroll the focused column; scrolling back to the end follows new text again |
+| Ctrl-C | stop the answers still coming; quit when nothing is answering |
+
+The input box takes the usual readline (emacs-mode) keys:
+
+| Key | Effect |
+|---|---|
+| Ctrl-A / Ctrl-E, Home / End | cursor to the start / end |
+| Ctrl-B / Ctrl-F, ← → | cursor one char back / forward |
+| Alt-B / Alt-F, Alt-← → or Ctrl-← → | cursor one word back / forward |
+| Ctrl-W | cut the word before the cursor (up to whitespace, like bash) |
+| Alt-Backspace / Alt-D | cut the word before / after the cursor (stops at punctuation too) |
+| Ctrl-U / Ctrl-K | cut from the cursor to the start / end |
+| Ctrl-Y | paste the last cut text |
+| Ctrl-H, Backspace / Ctrl-D, Delete | delete the char before / under the cursor |
+| Ctrl-T | swap the two chars around the cursor |
+
+On macOS the Alt keys need Option set to send Esc+ (iTerm2: Profiles → Keys; Terminal.app: "Use Option as Meta key"). While the TUI captures the mouse, select text with Option-drag (iTerm2, Terminal.app) or Shift-drag (most other terminals).
+
+## Logging in
+
+```bash
+pask login kimi      # also: metaso, kagi
+pask logout kimi     # forget the saved session
+```
+
+`pask login <channel>` opens a Chrome, Edge or Chromium window on the site and waits while you log in there yourself (QR code, SMS, captcha: whatever the site asks). Once the site's cookies or localStorage show a login, pask saves them, closes the window, and exits. Ctrl-C, closing the window, or 15 minutes without a login cancels it.
+
+The window uses pask's own browser profile in `~/.config/pask/browser`, apart from your everyday browser. That profile keeps the login, so running `pask login` again after a session expires usually finishes on its own. Sessions are saved in `~/.config/pask/sessions/<channel>.json` (mode 600) and are never printed.
+
+| Channel | Logged in when | Saved |
+|---|---|---|
+| `kimi` | localStorage has `access_token` and `refresh_token` | those two values; pask refreshes the 15-minute `access_token` itself and saves the new pair |
+| `metaso` | cookies `uid` and `sid` are set | all metaso.cn cookies; they are used before `[metaso] cookie` |
+| `kagi` | cookie `kagi_session` is set | all kagi.com cookies; `kagi_session` is used before `[kagi] session` |
+
+pask finds the browser in `/Applications` (Chrome, then Edge, then Chromium) or on `PATH`; set `[browser] path` to pick one. Logging in drives a site's web API with your account, which its terms may not allow; use an account you are fine with.
+
+## Config file
+
+pask reads a TOML file from the first of: `--config <path>`, `$PASK_CONFIG`, `~/.config/pask/config.toml` (`$XDG_CONFIG_HOME/pask/config.toml` when that is set). A missing default file is fine; a missing file named by `--config` or `$PASK_CONFIG` is an error, and so are unknown keys. Every key is optional.
+
+```toml
+# Channels asked when -c is not given.
+channels = ["qq", "metaso", "glm", "kimi"]
+
+[kagi]
+# The kagi_session cookie: the bare value, "kagi_session=...", or a whole pasted Cookie header.
+session = "..."
+
+[metaso]
+# The Cookie header of a browser logged in to metaso.cn, for more than the few answers
+# metaso gives visitors. A `pask login metaso` session is used before this.
+cookie = "..."
+
+[browser]
+# The browser `pask login` opens. Default: Chrome, Edge or Chromium, the first found.
+path = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+```
+
+Keep the file at mode 600 (`chmod 600 ~/.config/pask/config.toml`); pask warns when a file holding a cookie is readable by others. The Kagi session is the first of `$PASK_KAGI_SESSION`, the `pask login kagi` session, `[kagi] session`, and the older `~/.config/pask/kagi_session` file.
+
+Everything pask keeps lives in `~/.config/pask/`:
+
+| Path | What |
+|---|---|
+| `config.toml` | the config file above, written by you |
+| `sessions/<channel>.json` | logins saved by `pask login` (mode 600) |
+| `browser/` | the browser profile `pask login` uses |
+| `metaso_tid`, `chatglm_device_id` | visitor ids, made on first use the way each site's page makes them |
+
+## Output formats
+
+`-o, --output` picks how answers are printed. Status lines (the `…` marker, errors in the text formats, `(new conversation)`) always go to stderr.
+
+| `-o` | Prints |
+|---|---|
+| `text` (line-mode default) | each whole answer when it is complete, in the order channels finish |
+| `stream` (TUI default) | answer text as it arrives. In line mode one channel prints at a time; text from the others is held back and printed when the current one finishes |
+| `json` | one JSON event per line (NDJSON): `question`, then `answer` or `error` per channel, then `done` |
+| `stream-json` | the `json` events, plus a `delta` event for every piece of text as it arrives |
+
+`-s` adds each answer's source list in `text` and `stream`; JSON always has it.
+
+```bash
+pask --no-tui -o stream -q 'Rust 的所有权是什么'
+printf '举个例子\n' | pask -c qq -o stream-json -q 'Rust 的所有权是什么' | jq -c 'select(.type == "answer")'
+```
+
+### JSON events
+
+Every event has `type` and `turn`. `turn` counts questions in the run from 1 and keeps counting after `/new`. Events of one turn come in this order: `question`, then the `delta`, `answer` and `error` events of all channels interleaved as they happen, then `done`. A channel ends with exactly one `answer` or `error`, unless the turn is interrupted.
+
+```json
+{"type":"question","turn":1,"text":"1+1=?","channels":["qq","kimi"]}
+{"type":"delta","turn":1,"channel":"qq","text":"1+1"}
+{"type":"answer","turn":1,"channel":"qq","text":"1+1 = 2","related":["为什么 1+1=2"],"sources":null}
+{"type":"error","turn":1,"channel":"kimi","message":"not logged in to Kimi; run `pask login kimi` to log in (opens https://www.kimi.com/)"}
+{"type":"done","turn":1,"dropped":[],"session":{"qq":{"uid":"cuid_…","session_id":"…"}}}
+```
+
+| Field | Meaning |
+|---|---|
+| `channel` | the `-c` name, such as `qq` or `kimi` |
+| `question.channels` | the channels asked this turn |
+| `delta.text` | the next piece of the answer text |
+| `answer.text` | the whole answer, markdown |
+| `answer.related` | suggested follow-up questions, possibly empty |
+| `answer.sources` | numbered source list as markdown, or `null` |
+| `error.message` | what went wrong |
+| `done.dropped` | channels that had not finished when Ctrl-C interrupted the turn; empty otherwise |
+| `done.session` | each connected channel's conversation state after this turn, for `--resume`: `qq` `{uid, session_id}`, `metaso` `{conversation_id, parent_id}`, `glm` `{conversation_id}`, `kimi` `{chat_id, parent_id}`, `kagi` `{thread_id, branch}`; `null` for a channel with no conversation yet |
+
+Use `answer.text` as the answer. The `delta` texts are for live display and do not always add up to it: Kagi's first turn streams a plain preview of the page's HTML updates without citation marks, and its final markdown adds `【n】` marks.
+
+### Continuing in a later run
+
+`--resume '<json>'` continues the conversations of an earlier run: pass the `session` object from its last `done` event. Channels with a saved state continue their conversation (Kagi goes straight to Kagi Assistant, so no new search is used); other channels start a new one. The state holds conversation IDs only, never cookies or tokens.
+
+```bash
+s=$(printf '' | pask -c qq -o json -q 我叫小明 | jq -c 'select(.type == "done").session')
+printf '' | pask -c qq -o json --resume "$s" -q 我叫什么名字
+```
+
+## Limits
+
+- **秘塔** answers a visitor a few times, then the stream returns `4001 搜索次数超出限制` (or `429 Too Many Requests`). For more, run `pask login metaso`, or put the `Cookie` request header of a logged-in metaso.cn page (DevTools → Network) in `[metaso] cookie`. pask keeps its own visitor id in `~/.config/pask/metaso_tid`, the way the page keeps its `tid` cookie; a `tid` in a saved or configured cookie takes precedence.
+- **Kagi**: each first question uses one search from the account's quota; follow-ups go through Kagi Assistant and count toward its interaction limit instead. Trial accounts get 100 searches in total, and they do not reset; the search stream reports what is left as `free_search_remaining`, and pask names it in the error once it reaches 0. Paid Starter plans reset monthly ([Kagi plan types](https://help.kagi.com/kagi/plans/plan-types.html)). To set the cookie by hand instead of `pask login kagi`: log in to kagi.com, open DevTools → Application → Cookies → `https://kagi.com`, and copy the value of `kagi_session`.
+- **Kimi**: every question adds a chat to your Kimi history.
+
+## Channel protocols
+
+These sections record each site's API as captured from a real browser: endpoints, payloads, stream formats. Update them together with the code when a site changes.
+
+### 元宝
+
+These requests were captured from the so.qq.com page with Chrome.
+
+1. `GET https://so.qq.com/` returns `Set-Cookie: cuid=...`. The page uses `cuid_<cuid>` as `uid`.
+2. `POST https://lizhiassistant.search.qq.com/browser_aimode/aimode/query_get` with a JSON body (`session_id`, `uid`, `query`, `ext`, `verify`) and `accept: text/event-stream`. The SSE stream sends:
+   - `{"data_type":"anti_crawl","data":{"status":"pass"}}`. Any other status means the request was blocked.
+   - `{"data_type":"query_info","query_id":N}`. `N` is the turn number in the session.
+   - OpenAI-style `chat.completion.chunk` lines; the text is in `choices[0].delta.content`.
+   - `{"data_type":"afu","data":[...]}`, the suggested follow-up questions.
+3. Multi-turn: send the same `session_id` again. The server keeps the history.
+4. `verify` is `generateAuthSign(query)` from the page bundle:
+   - `salt` = 16 random bytes as hex, `timestamp` = Unix seconds
+   - `sign` = hex(AES-256-CBC-PKCS7(key = SHA256(token), iv = salt, plaintext = md5_hex(query) + salt + timestamp))
+   - `token` is the constant `aimode_token_1739178536` from the bundle.
+
+   `cargo test` checks the port against a sign captured from the browser.
+
+The `ext.uskey`, `ext.h38` and `ext.h42` fingerprint fields can be empty. But `ext` must keep the shape the page sends: a minimal `ext` gets `anti_crawl: verify` (captcha).
+
+### 秘塔
+
+These requests were captured from the metaso.cn page with a logged-out Chrome.
+
+1. `GET https://metaso.cn/` returns the page. `<meta id="meta-token" content="...">` holds the API token.
+2. The page creates a `tid` cookie, a random lowercase UUID kept for two years, and sends it with every request. Without `tid`, the chat API answers `429 Too Many Requests`; no other cookie is needed (the Aliyun device-fingerprint cookies can be left out).
+3. `POST https://metaso.cn/api/search/chat` with headers `token: <meta-token>`, `metaso-pc: pc`, `accept: text/event-stream`, and a JSON body `{model: "fast_thinking", stream: true, messages: [{content, conversationId, ...}], mode: "detail", token, ...}`. The SSE stream sends:
+   - `{"type":"conversation_init","data":{"id":C}}` (first turn only), `user_message_init`, and `{"type":"response_message_init","data":{"id":R}}`
+   - `{"type":"heartbeat"}` while waiting
+   - OpenAI-style chunks with `choices[0].delta`: `reasoning_content` is the search progress, `content` is the answer (markdown with `[[n]]` citation marks), `citations` is the source list (`title`, `link`, `snippet`)
+   - `{"type":"error","code":N,"msg":...}` on failure, e.g. `4001 搜索次数超出限制` once a visitor is out of answers
+   - `data:[DONE]`
+4. Multi-turn: send `conversationId: C` in the message and in the body, plus `parentId` / `parentMessageId: R` from the previous answer's `response_message_init`. Each answer gives a new `R`.
+
+### 智谱清言
+
+These requests were captured from the chatglm.cn page with a logged-out Chrome. Visitors chat as guests; no login is needed.
+
+1. Every request carries `App-Name: chatglm`, `X-App-Platform: pc`, `X-App-Version: 0.0.1`, `X-Device-Id`, `X-Request-Id`, `X-Timestamp`, `X-Nonce` and `X-Sign`. The device id is a random 32-hex-digit UUID the page keeps in local storage; pask keeps one in `~/.config/pask/chatglm_device_id`.
+   - `X-Timestamp` is Unix milliseconds with the second-to-last digit replaced by a check digit: (sum of the other digits) mod 10.
+   - `X-Nonce` is a random 32-hex-digit UUID.
+   - `X-Sign` = md5_hex(`{timestamp}-{nonce}-{secret}`), where `secret` is the constant `8a1317a7468aa3ad86e997d08f3f31cb` from the page bundle. `cargo test` checks the port against a sign captured from the browser.
+2. `POST https://chatglm.cn/chatglm/user-api/guest/access` with `{}` returns `result.access_token`, a JWT valid for 24 hours and tied to the device id (the same device id gets the same guest user).
+3. `POST https://chatglm.cn/chatglm/agent-api/chat/stream` with `Authorization: Bearer <access_token>`, `accept: text/event-stream` and `{assistant_id: "65940acff94777010aa6b796", conversation_id: "", meta_data: {selected_model: "glm-5.3-flash", is_networking: true, chat_mode: "main_chat", ...}, messages: [{role: "user", content: [{type: "text", text}]}]}`. The SSE `data:` lines are JSON messages `{conversation_id, parts, status, last_error, meta_data}`, plus `data: HEARTBEAT` keep-alives:
+   - each part has a `logic_id` and `content` items of type `text` (the answer), `think`, `tool_calls` (the search queries) and `tool_result` (search results as `[ref_id=turn1search0†Title†URL]` lines)
+   - ordinary events carry only the new piece of each item; events with `meta_data.full: true` repeat whole parts
+   - the answer cites sources as `【turn1searchN】`; the last event has `status: "finish"`
+4. Multi-turn: send the `conversation_id` of the first answer.
+
+### Kimi
+
+These requests were captured from a logged-in Edge.
+
+1. The page keeps two JWTs in localStorage: `access_token` (valid for 15 minutes) and `refresh_token` (valid for 90 days). Logged-out visitors have neither. The `kimi-auth` cookie is a stale copy and is not used.
+2. `POST https://auth.kimi.com/api/account.gateway.v1.AuthService/RefreshToken` (Connect unary JSON, `connect-protocol-version: 1`) with `{"refresh_token": ...}` returns a new `access_token` and `refresh_token`. An invalid token gets `401 {"code":"unauthenticated"}`.
+3. `POST https://www.kimi.com/apiv2/kimi.gateway.chat.v1.ChatService/Chat` with `Authorization: Bearer <access_token>`, `content-type: application/connect+json`, `connect-protocol-version: 1`, `x-msh-platform: web`. It is a Connect server-streaming call: the request body and every reply are frames of one flag byte, a 4-byte big-endian length and a JSON message; the last frame has flag 2 and carries `error` on failure. The request is `{scenario: "SCENARIO_CHAT", tools: [{type: "TOOL_TYPE_SEARCH", search: {}}], message: {role: "user", blocks: [{message_id: "", text: {content}}]}, options: {model: "k28-instant", thinking: true, ...}}`. The page also sends `x-msh-device-id`, `x-msh-session-id`, `x-traffic-id` and a `x-msh-shield-data` token; the API answers without them.
+4. Replies are patches: `{op: "set" | "append", mask, chat | message | block}`, plus `heartbeat` and a final `done`. `chat.id` is the chat; the `message` with `role: "assistant"` is the answer; `block.text.content` is the answer text (`set` replaces it, `append` adds to it), and `block.think` is the model's thinking.
+5. Multi-turn: send `chat_id` and `message.parent_id` = the previous answer's message id.
+
+### Kagi
+
+These requests were captured from a logged-in Edge. Every request sends only `Cookie: kagi_session=...`.
+
+First question (Quick Answer, what the search page does for a query ending in `?`):
+
+1. `GET https://kagi.com/socket/search?q=...` (SSE). The data lines are JSON arrays of `{tag, payload}`. The `search_results_json` payload is a JSON string `{items, answer_box}`. The `free_search_remaining` tag shows the remaining quota on trial accounts.
+2. `POST https://assistant-api.kagi.com/mother/context` with `{query, items, answer_box}` and `accept: application/vnd.kagi.stream`. The response is records separated by `\0\n`:
+   - `update:{output_text}`, where `output_text` is the whole answer so far as HTML. pask renders it as plain text (citation `<sup>`s dropped) and streams the part that extends the previous update
+   - `final:{output_text, output_data, thread_id}`. `output_data` has `markdown`, `md_references` (numbered sources) and `followup_questions`.
+
+Follow-ups continue `thread_id` in Kagi Assistant. This is the same thread the page's follow-up box opens at `assistant.kagi.com/chat/<thread_id>?profile=ki_quick`.
+
+1. `GET https://assistant.kagi.com/api/v2/conversations/<thread_id>/init` returns `active_branch.uuid`.
+2. `POST https://assistant.kagi.com/api/v2/branches/<branch>/respond` with `{"content": "...", "model": "ki_quick", "enable_search": true, "operation": "new_turn", ...}` returns `assistant_turn_uuid`.
+3. `GET https://assistant.kagi.com/api/v2/turns/<turn>/stream` (SSE) sends `event` objects: `node.created` / `node.delta` / `node.completed`, then `turn.completed`. The answer is the `node.delta` text of nodes created with `payload.kind == "text"`. Nodes with `kind == "activity"` are the model's thinking. The last line is `{"is_final": true, "billing": {...}}`.
+
+Without the cookie, every endpoint returns `401 not_authenticated`. Logged-out visitors get a guest session only after passing a Cloudflare Turnstile check on the page, so pask does not try that.
+
+### Google AI Mode (not implemented)
+
+- `GET /search?udm=50&q=...` returns the page. Its `data-*` attributes hold `srtst`, `garc`, `xsrf-folif-token`, `elrc` and others.
+- Answers come from `GET /async/folif?...&async=_fmt:adl,_xsrf:<folif token>` as HTML fragments. Follow-ups add `mstk` from `data-mstk` in the previous answer.
+- Blockers: the search page needs JS (SearchGuard) and checks the TLS fingerprint. curl and Playwright-launched Chrome get redirected to `/sorry` (captcha) or a `SG_REL` soft block. [XD06/google-ai-mode](https://github.com/XD06/google-ai-mode) reports that a Chrome started normally and driven over CDP works, after visiting the home page first.
