@@ -38,14 +38,14 @@ fn any_session(_: &[(String, String)]) -> bool {
     true
 }
 
-/// 智谱清言 gives every visitor a guest `chatglm_token`; a login replaces it with one
-/// whose JWT has `is_guest: false`.
+/// 智谱清言 gives every visitor a guest `chatglm_token`, whose JWT has `is_guest: true`; a
+/// login replaces it with one that has no `is_guest` claim.
 fn glm_logged_in(cookies: &[(String, String)]) -> bool {
     cookies
         .iter()
         .find(|(k, _)| k == "chatglm_token")
         .and_then(|(_, v)| jwt_claims(v))
-        .is_some_and(|c| c["is_guest"] == false)
+        .is_some_and(|c| c["is_guest"] != true)
 }
 
 /// The claims of a JWT, without checking its signature.
@@ -116,7 +116,13 @@ pub async fn login(ch: Channel, flag: Option<&str>, configured: Option<&Path>) -
     let profile = config::dir().join(profile_dir(&exe));
     config::create_private_dir(&profile)?;
     eprintln!("pask: opening {}", exe.display());
-    let mut window = Window::open(&exe, &profile, site.url)?;
+    let mut window = match Window::attach(&profile, site.url).await {
+        Some(w) => {
+            eprintln!("pask: using the pask browser window that is already open");
+            w
+        }
+        None => Window::open(&exe, &profile, site.url)?,
+    };
     eprintln!(
         "pask: log in to {} in the browser window that just opened ({}). Waiting… (Ctrl-C to cancel)",
         ch.label(),
@@ -154,7 +160,7 @@ async fn wait_for_login(w: &mut Window, site: &Site) -> Result<Session> {
         }
         // Cookies come from the browser itself; reading localStorage means attaching to the
         // page, so wait with that until the cookies show a login (captchas may notice it).
-        let cookies = w.cdp.cookies(site.domain).await?;
+        let cookies = w.cdp.cookies(site).await?;
         let has_cookies = site.need_cookies.iter().all(|n| cookies.iter().any(|(k, v)| k == n && !v.is_empty()))
             && (site.logged_in)(&cookies);
         let storage = if site.storage.is_empty() || !has_cookies { Default::default() } else { w.cdp.storage(site).await? };
@@ -252,11 +258,21 @@ fn profile_dir(exe: &Path) -> String {
 
 /// A browser process with pask's profile, and a CDP connection to it.
 struct Window {
-    child: Child,
+    /// `None` when pask attached to a browser started by an earlier `pask login`.
+    child: Option<Child>,
     cdp: Cdp,
 }
 
 impl Window {
+    /// Attaches to the pask browser already running on `profile`, if any, and opens `url`
+    /// in it. A login that failed earlier may have left it open, logged in.
+    async fn attach(profile: &Path, url: &str) -> Option<Self> {
+        let ws = devtools_url(&std::fs::read_to_string(profile.join("DevToolsActivePort")).ok()?)?;
+        let mut w = Self { child: None, cdp: Cdp { url: ws, ..Default::default() } };
+        w.cdp.call(None, "Target.createTarget", json!({"url": url})).await.ok()?;
+        Some(w)
+    }
+
     fn open(exe: &Path, profile: &Path, url: &str) -> Result<Self> {
         let port_file = profile.join("DevToolsActivePort");
         let _ = std::fs::remove_file(&port_file);
@@ -268,15 +284,12 @@ impl Window {
             .stderr(Stdio::null())
             .spawn()
             .with_context(|| format!("start {}", exe.display()))?;
-        let mut w = Self { child, cdp: Cdp::default() };
+        let mut w = Self { child: Some(child), cdp: Cdp::default() };
         // Chrome writes its port and browser target path once it listens.
         let deadline = Instant::now() + Duration::from_secs(20);
         let ws = loop {
-            if let Ok(s) = std::fs::read_to_string(&port_file)
-                && let Some((port, path)) = s.split_once('\n')
-                && !path.trim().is_empty()
-            {
-                break format!("ws://127.0.0.1:{}{}", port.trim(), path.trim());
+            if let Some(ws) = std::fs::read_to_string(&port_file).ok().as_deref().and_then(devtools_url) {
+                break ws;
             }
             if w.exited() {
                 bail!(
@@ -294,19 +307,26 @@ impl Window {
         Ok(w)
     }
 
+    /// Whether the browser quit. An attached browser counts as running; a closed one shows
+    /// up as a CDP error instead.
     fn exited(&mut self) -> bool {
-        !matches!(self.child.try_wait(), Ok(None))
+        self.child.as_mut().is_some_and(|c| !matches!(c.try_wait(), Ok(None)))
     }
 
     fn kill(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        if let Some(c) = self.child.as_mut() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
     }
 
     /// Closes the browser cleanly so the profile keeps the login; kills it if that fails.
     async fn close(mut self) {
         if !self.exited() {
             let _ = tokio::time::timeout(Duration::from_secs(5), self.cdp.call(None, "Browser.close", json!({}))).await;
+        }
+        if self.child.is_none() {
+            return;
         }
         for _ in 0..50 {
             if self.exited() {
@@ -363,28 +383,50 @@ impl Cdp {
     }
 
     /// Cookies of `domain` and its subdomains, as name/value pairs.
-    async fn cookies(&mut self, domain: &str) -> Result<Vec<(String, String)>> {
-        let r = self.call(None, "Storage.getCookies", json!({})).await?;
-        Ok(cookies_for(&r["cookies"], domain))
+    /// The cookies of `site.domain` and its subdomains, as name/value pairs.
+    ///
+    /// `Storage.getCookies` reads them from the browser without touching a page. Edge can
+    /// reject it ("Browser context management is not supported"); then pask asks a page
+    /// of the site with `Network.getCookies`.
+    async fn cookies(&mut self, site: &Site) -> Result<Vec<(String, String)>> {
+        if let Ok(r) = self.call(None, "Storage.getCookies", json!({})).await {
+            return Ok(cookies_for(&r["cookies"], site.domain));
+        }
+        let Some(session) = self.page_session(site).await? else {
+            return Ok(vec![]);
+        };
+        let urls = json!([site.origin, site.url]);
+        match self.call(Some(&session), "Network.getCookies", json!({"urls": urls})).await {
+            Ok(r) => Ok(cookies_for(&r["cookies"], site.domain)),
+            Err(_) => {
+                self.sessions.retain(|(_, s)| *s != session);
+                Ok(vec![])
+            }
+        }
     }
 
-    /// The `site.storage` localStorage values of the first open page of `site.origin`.
-    async fn storage(&mut self, site: &Site) -> Result<std::collections::BTreeMap<String, String>> {
+    /// A CDP session on the first open page of `site.origin`, attaching to it if needed.
+    async fn page_session(&mut self, site: &Site) -> Result<Option<String>> {
         let targets = self.call(None, "Target.getTargets", json!({})).await?;
         let page = targets["targetInfos"].as_array().into_iter().flatten().find(|t| {
             t["type"] == "page" && t["url"].as_str().is_some_and(|u| u.starts_with(site.origin))
         });
         let Some(target) = page.and_then(|t| t["targetId"].as_str()).map(str::to_string) else {
-            return Ok(Default::default());
+            return Ok(None);
         };
-        let session = match self.sessions.iter().find(|(t, _)| *t == target) {
-            Some((_, s)) => s.clone(),
-            None => {
-                let r = self.call(None, "Target.attachToTarget", json!({"targetId": target, "flatten": true})).await?;
-                let s = r["sessionId"].as_str().ok_or_else(|| anyhow!("attachToTarget gave no session"))?.to_string();
-                self.sessions.push((target, s.clone()));
-                s
-            }
+        if let Some((_, s)) = self.sessions.iter().find(|(t, _)| *t == target) {
+            return Ok(Some(s.clone()));
+        }
+        let r = self.call(None, "Target.attachToTarget", json!({"targetId": target, "flatten": true})).await?;
+        let s = r["sessionId"].as_str().ok_or_else(|| anyhow!("attachToTarget gave no session"))?.to_string();
+        self.sessions.push((target, s.clone()));
+        Ok(Some(s))
+    }
+
+    /// The `site.storage` localStorage values of the first open page of `site.origin`.
+    async fn storage(&mut self, site: &Site) -> Result<std::collections::BTreeMap<String, String>> {
+        let Some(session) = self.page_session(site).await? else {
+            return Ok(Default::default());
         };
         let keys = serde_json::to_string(site.storage)?;
         let expr = format!(
@@ -400,6 +442,13 @@ impl Cdp {
         };
         Ok(serde_json::from_str(r["result"]["value"].as_str().unwrap_or("{}")).unwrap_or_default())
     }
+}
+
+/// The browser websocket URL from a `DevToolsActivePort` file (port, then path).
+fn devtools_url(port_file: &str) -> Option<String> {
+    let (port, path) = port_file.split_once('\n')?;
+    let (port, path) = (port.trim(), path.trim());
+    (!port.is_empty() && path.starts_with('/')).then(|| format!("ws://127.0.0.1:{port}{path}"))
 }
 
 /// Name/value pairs of the cookies in a `Storage.getCookies` result that belong to `domain`.
@@ -446,6 +495,16 @@ mod tests {
     }
 
     #[test]
+    fn reads_the_devtools_port_file() {
+        assert_eq!(
+            devtools_url("57877\n/devtools/browser/ab-cd\n").as_deref(),
+            Some("ws://127.0.0.1:57877/devtools/browser/ab-cd")
+        );
+        assert_eq!(devtools_url("57877\n"), None);
+        assert_eq!(devtools_url(""), None);
+    }
+
+    #[test]
     fn picks_profiles_and_the_default_browser() {
         let edge = Path::new("/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge");
         assert_eq!(profile_dir(edge), "browser-edge");
@@ -463,11 +522,11 @@ mod tests {
 
     #[test]
     fn glm_guest_tokens_are_not_a_login() {
-        // Payloads {"is_guest":true} and {"is_guest":false}.
-        let guest = vec![("chatglm_token".to_string(), "e30.eyJpc19ndWVzdCI6dHJ1ZX0.s".to_string())];
-        let user = vec![("chatglm_token".to_string(), "e30.eyJpc19ndWVzdCI6ZmFsc2V9.s".to_string())];
-        assert!(!glm_logged_in(&guest));
-        assert!(glm_logged_in(&user));
+        // Payloads {"is_guest":true} (a guest) and {"type":"access"} (logged in: no is_guest).
+        let token = |p: &str| vec![("chatglm_token".to_string(), format!("e30.{p}.s"))];
+        assert!(!glm_logged_in(&token("eyJpc19ndWVzdCI6dHJ1ZX0")));
+        assert!(glm_logged_in(&token("eyJ0eXBlIjoiYWNjZXNzIn0")));
+        assert!(!glm_logged_in(&token("not-base64!")), "an unreadable token is no login");
         assert!(!glm_logged_in(&[]));
     }
 }
