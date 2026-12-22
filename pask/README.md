@@ -6,7 +6,7 @@ pask asks several web AI search engines the same question at once and shows thei
 |---|---|---|---|
 | `qq` | 元宝搜索 AI 模式, https://so.qq.com/ | yes | none |
 | `metaso` | 秘塔 AI 搜索, https://metaso.cn/ | yes | none for a few answers; `pask login metaso` for more |
-| `glm` | 智谱清言, https://chatglm.cn/ | yes | none (guest) |
+| `glm` | 智谱清言, https://chatglm.cn/ | yes | none for a few answers; `pask login glm` for more |
 | `kimi` | Kimi, https://www.kimi.com/ | yes | `pask login kimi` |
 | `kagi` | Kagi Quick Answer, follow-ups in Kagi Assistant | yes | `pask login kagi`, or a `kagi_session` cookie |
 
@@ -90,7 +90,7 @@ On macOS the Alt keys need Option set to send Esc+ (iTerm2: Profiles → Keys; T
 ## Logging in
 
 ```bash
-pask login kimi      # also: metaso, kagi
+pask login kimi      # also: glm, metaso, kagi
 pask logout kimi     # forget the saved session
 ```
 
@@ -101,6 +101,7 @@ The window uses pask's own browser profile in `~/.config/pask/browser`, apart fr
 | Channel | Logged in when | Saved |
 |---|---|---|
 | `kimi` | localStorage has `access_token` and `refresh_token` | those two values; pask refreshes the 15-minute `access_token` itself and saves the new pair |
+| `glm` | cookies `chatglm_token` and `chatglm_refresh_token` are set and the token is not a guest's (`is_guest: false`) | all chatglm.cn cookies and the page's device id `chatglm-deid`; pask refreshes the token itself and saves the new pair |
 | `metaso` | cookies `uid` and `sid` are set | all metaso.cn cookies; they are used before `[metaso] cookie` |
 | `kagi` | cookie `kagi_session` is set | all kagi.com cookies; `kagi_session` is used before `[kagi] session` |
 
@@ -195,6 +196,7 @@ printf '' | pask -c qq -o json --resume "$s" -q 我叫什么名字
 ## Limits
 
 - **秘塔** answers a visitor a few times, then the stream returns `4001 搜索次数超出限制` (or `429 Too Many Requests`). For more, run `pask login metaso`, or put the `Cookie` request header of a logged-in metaso.cn page (DevTools → Network) in `[metaso] cookie`. pask keeps its own visitor id in `~/.config/pask/metaso_tid`, the way the page keeps its `tid` cookie; a `tid` in a saved or configured cookie takes precedence.
+- **智谱清言** answers a guest a few times per device, then `chat/stream` replies `您已多次体验过对话, 请登录后继续使用`, and pask shows that with a hint to run `pask login glm`.
 - **Kagi**: each first question uses one search from the account's quota; follow-ups go through Kagi Assistant and count toward its interaction limit instead. Trial accounts get 100 searches in total, and they do not reset; the search stream reports what is left as `free_search_remaining`, and pask names it in the error once it reaches 0. Paid Starter plans reset monthly ([Kagi plan types](https://help.kagi.com/kagi/plans/plan-types.html)). To set the cookie by hand instead of `pask login kagi`: log in to kagi.com, open DevTools → Application → Cookies → `https://kagi.com`, and copy the value of `kagi_session`.
 - **Kimi**: every question adds a chat to your Kimi history.
 
@@ -244,7 +246,8 @@ These requests were captured from the chatglm.cn page with a logged-out Chrome. 
    - `X-Timestamp` is Unix milliseconds with the second-to-last digit replaced by a check digit: (sum of the other digits) mod 10.
    - `X-Nonce` is a random 32-hex-digit UUID.
    - `X-Sign` = md5_hex(`{timestamp}-{nonce}-{secret}`), where `secret` is the constant `8a1317a7468aa3ad86e997d08f3f31cb` from the page bundle. `cargo test` checks the port against a sign captured from the browser.
-2. `POST https://chatglm.cn/chatglm/user-api/guest/access` with `{}` returns `result.access_token`, a JWT valid for 24 hours and tied to the device id (the same device id gets the same guest user).
+2. `POST https://chatglm.cn/chatglm/user-api/guest/access` with `{}` returns `result.access_token`, a JWT valid for 24 hours and tied to the device id (the same device id gets the same guest user). Guests get a few answers per device; after that `chat/stream` answers `200` with plain JSON instead of a stream: `{"status":500,"message":"您已多次体验过对话, 请登录后继续使用","result":null}`.
+   - Logged in, the page keeps the tokens in cookies `chatglm_token` / `chatglm_refresh_token` (a guest gets them too, with `is_guest: true` in the JWT) and its device id in localStorage `chatglm-deid`. `POST https://chatglm.cn/chatglm/user-api/user/refresh` with `Authorization: Bearer <refresh_token>` (and the signed headers) returns `result.access_token` and `result.refresh_token`.
 3. `POST https://chatglm.cn/chatglm/agent-api/chat/stream` with `Authorization: Bearer <access_token>`, `accept: text/event-stream` and `{assistant_id: "65940acff94777010aa6b796", conversation_id: "", meta_data: {selected_model: "glm-5.3-flash", is_networking: true, chat_mode: "main_chat", ...}, messages: [{role: "user", content: [{type: "text", text}]}]}`. The SSE `data:` lines are JSON messages `{conversation_id, parts, status, last_error, meta_data}`, plus `data: HEARTBEAT` keep-alives:
    - each part has a `logic_id` and `content` items of type `text` (the answer), `think`, `tool_calls` (the search queries) and `tool_result` (search results as `[ref_id=turn1search0†Title†URL]` lines)
    - ordinary events carry only the new piece of each item; events with `meta_data.full: true` repeat whole parts

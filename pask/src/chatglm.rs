@@ -4,7 +4,12 @@
 //! - Every API request carries `X-Device-Id`, `X-Timestamp`, `X-Nonce` and `X-Sign` (see
 //!   [`sign`]). The device id is a random hex UUID the page keeps in local storage.
 //! - `POST /chatglm/user-api/guest/access` with `{}` returns a guest `access_token` (a JWT
-//!   valid for 24 hours, tied to the device id).
+//!   valid for 24 hours, tied to the device id). Guests get a few answers per device; then
+//!   `chat/stream` answers with plain JSON `{"status": 500, "message": "您已多次体验过对话,
+//!   请登录后继续使用"}` instead of a stream.
+//! - A login (`pask login glm`) leaves `chatglm_token` / `chatglm_refresh_token` cookies and
+//!   the page's device id `chatglm-deid` in localStorage. `POST /chatglm/user-api/user/refresh`
+//!   with `Authorization: Bearer <refresh_token>` returns a new pair.
 //! - `POST /chatglm/agent-api/chat/stream` with `Authorization: Bearer <token>` streams the
 //!   answer as SSE. Each event is the whole message so far as `parts`; a part's `content`
 //!   holds `text` pieces (the answer), `think`, `tool_calls` and `tool_result` (search results).
@@ -17,7 +22,8 @@ use futures_util::StreamExt;
 use md5::{Digest as _, Md5};
 use serde_json::{Value, json};
 
-use crate::{Answer, USER_AGENT};
+use crate::config::{self, Session};
+use crate::{Answer, Channel, USER_AGENT};
 
 const API: &str = "https://chatglm.cn/chatglm";
 /// Hard-coded in the page bundle, in the function that builds `X-Sign`.
@@ -30,15 +36,31 @@ pub struct Chatglm {
     http: reqwest::Client,
     device_id: String,
     token: String,
+    /// The `pask login glm` session, when logged in; `None` for a guest.
+    login: Option<Session>,
     conversation: Option<String>,
 }
 
 impl Chatglm {
-    /// Gets a guest token for `device_id`. `state` is a saved [`Chatglm::state`].
-    pub async fn connect(device_id: String, state: Option<&Value>) -> Result<Self> {
+    /// Uses the `pask login glm` session when there is one, or else gets a guest token for
+    /// `device_id`. `state` is a saved [`Chatglm::state`].
+    pub async fn connect(device_id: String, login: Option<Session>, state: Option<&Value>) -> Result<Self> {
         let http = reqwest::Client::builder().user_agent(USER_AGENT).build()?;
-        let mut c = Self { http, device_id, token: String::new(), conversation: None };
-        let r: Value = c
+        let mut c = Self { http, device_id, token: String::new(), login: None, conversation: None };
+        match login {
+            Some(s) => c.use_login(s).await?,
+            None => c.guest().await?,
+        }
+        if let Some(s) = state {
+            let id = s["conversation_id"].as_str().filter(|v| !v.is_empty());
+            let Some(id) = id else { bail!("智谱清言 resume state needs conversation_id") };
+            c.conversation = Some(id.to_string());
+        }
+        Ok(c)
+    }
+
+    async fn guest(&mut self) -> Result<()> {
+        let r: Value = self
             .post("/user-api/guest/access")
             .json(&json!({}))
             .send()
@@ -50,17 +72,51 @@ impl Chatglm {
         if r["status"] != 0 {
             bail!("智谱清言 guest login failed: {}", r["message"].as_str().unwrap_or("unknown error"));
         }
-        c.token = r["result"]["access_token"]
+        self.token = r["result"]["access_token"]
             .as_str()
             .filter(|t| !t.is_empty())
             .ok_or_else(|| anyhow!("智谱清言 guest login returned no token"))?
             .to_string();
-        if let Some(s) = state {
-            let id = s["conversation_id"].as_str().filter(|v| !v.is_empty());
-            let Some(id) = id else { bail!("智谱清言 resume state needs conversation_id") };
-            c.conversation = Some(id.to_string());
+        Ok(())
+    }
+
+    /// Takes the logged-in tokens, refreshing them when the access token is about to expire.
+    async fn use_login(&mut self, mut s: Session) -> Result<()> {
+        if let Some(d) = s.storage.get("chatglm-deid").filter(|d| !d.is_empty()) {
+            self.device_id = d.clone();
         }
-        Ok(c)
+        let access = s.cookie_value("chatglm_token").unwrap_or_default();
+        let exp = crate::login::jwt_claims(&access).and_then(|c| c["exp"].as_u64()).unwrap_or(0);
+        if exp > now() + 300 {
+            self.token = access;
+            self.login = Some(s);
+            return Ok(());
+        }
+        let Some(refresh) = s.cookie_value("chatglm_refresh_token") else {
+            bail!("the 智谱清言 login has no refresh token; {}", crate::login::hint(Channel::Glm));
+        };
+        let resp = self
+            .post("/user-api/user/refresh")
+            .bearer_auth(&refresh)
+            .json(&json!({}))
+            .send()
+            .await
+            .context("POST user/refresh")?;
+        let http = resp.status();
+        let r: Value = resp.json().await.unwrap_or_default();
+        let ok = r["status"] == 0 || r["status"] == 200;
+        let (Some(a), Some(rt)) = (r["result"]["access_token"].as_str(), r["result"]["refresh_token"].as_str()) else {
+            if http.as_u16() == 401 || !ok {
+                bail!("the 智谱清言 login expired; {}", crate::login::hint(Channel::Glm));
+            }
+            bail!("智谱清言 token refresh returned no tokens");
+        };
+        s.set_cookie("chatglm_token", a);
+        s.set_cookie("chatglm_refresh_token", rt);
+        config::save_session(Channel::Glm, &s)?;
+        self.token = a.to_string();
+        self.login = Some(s);
+        Ok(())
     }
 
     /// What [`Chatglm::connect`] needs to continue this conversation in another run;
@@ -126,9 +182,23 @@ impl Chatglm {
             .await
             .context("POST chat/stream")?;
         if resp.status().as_u16() == 401 {
+            if self.login.is_some() {
+                bail!("the 智谱清言 login expired; {}", crate::login::hint(Channel::Glm));
+            }
             bail!("智谱清言 guest token expired; run pask again");
         }
-        let mut stream = resp.error_for_status()?.bytes_stream();
+        let resp = resp.error_for_status()?;
+        // Refusals come back as one JSON object instead of a stream.
+        let is_json = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|t| t.starts_with("application/json"));
+        if is_json {
+            let r: Value = resp.json().await.unwrap_or_default();
+            bail!("{}", refusal(&r, self.login.is_some()));
+        }
+        let mut stream = resp.bytes_stream();
         let mut turn = Turn::default();
         let mut buf = Vec::new();
         while let Some(chunk) = stream.next().await {
@@ -144,6 +214,19 @@ impl Chatglm {
         }
         turn.finish()
     }
+}
+
+fn now() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// The error for a `chat/stream` reply that is a JSON object rather than a stream.
+fn refusal(r: &Value, logged_in: bool) -> String {
+    let msg = r["message"].as_str().filter(|m| !m.is_empty()).unwrap_or("request refused");
+    if !logged_in && msg.contains("登录") {
+        return format!("智谱清言: {msg} (guest limit reached; {})", crate::login::hint(Channel::Glm));
+    }
+    format!("智谱清言 error {}: {msg}", r["status"])
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -330,6 +413,18 @@ mod tests {
                  [2] [Announcing Rust 1.85.0](https://blog.rust-lang.org/2025/02/20/Rust-1.85.0.html)"
             )
         );
+    }
+
+    #[test]
+    fn guest_limit_says_how_to_log_in() {
+        // Captured: the reply once a guest device has used up its answers.
+        let r: Value = serde_json::from_str(
+            r#"{"status":500,"message":"您已多次体验过对话, 请登录后继续使用","result":null,"rid":"0558879972dd4400"}"#,
+        )
+        .unwrap();
+        let e = refusal(&r, false);
+        assert!(e.contains("您已多次体验过对话") && e.contains("pask login glm"), "{e}");
+        assert!(!refusal(&r, true).contains("pask login glm"));
     }
 
     #[test]

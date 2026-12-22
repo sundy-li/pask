@@ -158,6 +158,19 @@ impl Session {
             .map(|(_, v)| v.to_string())
             .filter(|v| !v.is_empty())
     }
+
+    /// Sets cookie `name` to `value`, adding it if missing.
+    pub fn set_cookie(&mut self, name: &str, value: &str) {
+        let mut pairs: Vec<String> = self
+            .cookie
+            .split(';')
+            .map(str::trim)
+            .filter(|kv| !kv.is_empty() && kv.split_once('=').is_none_or(|(k, _)| k != name))
+            .map(str::to_string)
+            .collect();
+        pairs.push(format!("{name}={value}"));
+        self.cookie = pairs.join("; ");
+    }
 }
 
 pub fn session_path(ch: Channel) -> PathBuf {
@@ -268,6 +281,10 @@ mod tests {
         save_session_at(&path, &s).unwrap();
         assert_eq!(load_session_at(&path).unwrap(), Some(s));
         assert_eq!(load_session_at(&path).unwrap().unwrap().cookie_value("uid").as_deref(), Some("u2"));
+        let mut c = Session { cookie: "a=1; t=old; b=2".into(), ..Default::default() };
+        c.set_cookie("t", "new");
+        c.set_cookie("n", "3");
+        assert_eq!(c.cookie, "a=1; b=2; t=new; n=3");
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;

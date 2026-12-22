@@ -30,6 +30,30 @@ pub struct Site {
     /// The login is done once all of these are present.
     pub need_cookies: &'static [&'static str],
     pub need_storage: &'static [&'static str],
+    /// A further check on the cookies, for sites that also hand out guest sessions.
+    pub logged_in: fn(&[(String, String)]) -> bool,
+}
+
+fn any_session(_: &[(String, String)]) -> bool {
+    true
+}
+
+/// 智谱清言 gives every visitor a guest `chatglm_token`; a login replaces it with one
+/// whose JWT has `is_guest: false`.
+fn glm_logged_in(cookies: &[(String, String)]) -> bool {
+    cookies
+        .iter()
+        .find(|(k, _)| k == "chatglm_token")
+        .and_then(|(_, v)| jwt_claims(v))
+        .is_some_and(|c| c["is_guest"] == false)
+}
+
+/// The claims of a JWT, without checking its signature.
+pub fn jwt_claims(token: &str) -> Option<Value> {
+    use base64::Engine as _;
+    let payload = token.split('.').nth(1)?;
+    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
+    serde_json::from_slice(&bytes).ok()
 }
 
 /// The site `pask login` opens for `ch`, or `None` when the channel needs no login.
@@ -42,6 +66,17 @@ pub fn site(ch: Channel) -> Option<Site> {
             storage: &["access_token", "refresh_token"],
             need_cookies: &[],
             need_storage: &["access_token", "refresh_token"],
+            logged_in: any_session,
+        }),
+        Channel::Glm => Some(Site {
+            url: "https://chatglm.cn/",
+            domain: "chatglm.cn",
+            origin: "https://chatglm.cn",
+            // The tokens are tied to the page's device id.
+            storage: &["chatglm-deid"],
+            need_cookies: &["chatglm_token", "chatglm_refresh_token"],
+            need_storage: &["chatglm-deid"],
+            logged_in: glm_logged_in,
         }),
         Channel::Metaso => Some(Site {
             url: "https://metaso.cn/",
@@ -50,6 +85,7 @@ pub fn site(ch: Channel) -> Option<Site> {
             storage: &[],
             need_cookies: &["uid", "sid"],
             need_storage: &[],
+            logged_in: any_session,
         }),
         Channel::Kagi => Some(Site {
             url: "https://kagi.com/signin",
@@ -58,8 +94,9 @@ pub fn site(ch: Channel) -> Option<Site> {
             storage: &[],
             need_cookies: &["kagi_session"],
             need_storage: &[],
+            logged_in: any_session,
         }),
-        Channel::Qq | Channel::Glm => None,
+        Channel::Qq => None,
     }
 }
 
@@ -117,7 +154,7 @@ async fn wait_for_login(w: &mut Window, site: &Site) -> Result<Session> {
         let storage = if site.storage.is_empty() { Default::default() } else { w.cdp.storage(site).await? };
         let has_cookies = site.need_cookies.iter().all(|n| cookies.iter().any(|(k, v)| k == n && !v.is_empty()));
         let has_storage = site.need_storage.iter().all(|k| storage.get(*k).is_some_and(|v| !v.is_empty()));
-        if has_cookies && has_storage {
+        if has_cookies && has_storage && (site.logged_in)(&cookies) {
             let cookie = cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
             let saved_at = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             return Ok(Session { cookie, storage, saved_at });
@@ -345,7 +382,7 @@ mod tests {
 
     #[test]
     fn every_login_channel_has_a_site() {
-        for ch in [Channel::Kimi, Channel::Metaso, Channel::Kagi] {
+        for ch in [Channel::Kimi, Channel::Metaso, Channel::Kagi, Channel::Glm] {
             let s = site(ch).unwrap();
             assert!(s.url.starts_with(s.origin) || s.url.contains(s.domain));
             assert!(!s.need_cookies.is_empty() || !s.need_storage.is_empty());
@@ -353,5 +390,15 @@ mod tests {
             assert!(hint(ch).contains(&format!("pask login {}", ch.id())));
         }
         assert!(site(Channel::Qq).is_none());
+    }
+
+    #[test]
+    fn glm_guest_tokens_are_not_a_login() {
+        // Payloads {"is_guest":true} and {"is_guest":false}.
+        let guest = vec![("chatglm_token".to_string(), "e30.eyJpc19ndWVzdCI6dHJ1ZX0.s".to_string())];
+        let user = vec![("chatglm_token".to_string(), "e30.eyJpc19ndWVzdCI6ZmFsc2V9.s".to_string())];
+        assert!(!glm_logged_in(&guest));
+        assert!(glm_logged_in(&user));
+        assert!(!glm_logged_in(&[]));
     }
 }

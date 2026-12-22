@@ -161,10 +161,7 @@ fn now() -> u64 {
 
 /// The `exp` claim of a JWT, without checking its signature.
 fn jwt_exp(token: &str) -> Option<u64> {
-    use base64::Engine as _;
-    let payload = token.split('.').nth(1)?;
-    let bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(payload.trim_end_matches('=')).ok()?;
-    serde_json::from_slice::<Value>(&bytes).ok()?["exp"].as_u64()
+    crate::login::jwt_claims(token)?["exp"].as_u64()
 }
 
 fn request_body(query: &str, chat: Option<&Chat>) -> Value {

@@ -47,7 +47,7 @@ pub enum Channel {
     Qq,
     /// 秘塔 AI 搜索 (metaso.cn)
     Metaso,
-    /// 智谱清言 (chatglm.cn), as a guest, with web search
+    /// 智谱清言 (chatglm.cn), with web search; a guest for a few answers, then `pask login glm`
     Glm,
     /// Kimi (kimi.com), needs `pask login kimi`
     Kimi,
@@ -252,7 +252,8 @@ async fn connect(
         }
         Channel::Glm => {
             let device = config::visitor_id("chatglm_device_id", chatglm::new_device_id)?;
-            clients.glm = Some(Chatglm::connect(device, saved).await.context("connect 智谱清言")?);
+            let login = config::load_session(Channel::Glm)?;
+            clients.glm = Some(Chatglm::connect(device, login, saved).await.context("connect 智谱清言")?);
         }
         Channel::Kimi => {
             let Some(session) = config::load_session(Channel::Kimi)? else {
