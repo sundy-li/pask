@@ -18,7 +18,7 @@ use ratatui::{
     layout::{Constraint, Layout, Position, Rect},
     style::{Color, Modifier, Style, Stylize},
     text::{Line, Span},
-    widgets::{Block, Paragraph},
+    widgets::{Block, BorderType, Paragraph},
 };
 use unicode_width::UnicodeWidthChar;
 
@@ -594,11 +594,20 @@ impl Pane {
             },
             _ => ("", Color::DarkGray),
         };
-        let border = if focused { Style::new().fg(Color::Cyan) } else { Style::new().fg(Color::DarkGray) };
+        // Like a selected browser tab: the focused column has a thick cyan border and its
+        // name on a cyan tab; the others recede to a thin gray border and a gray name. This
+        // is the column Ctrl-O, the arrow keys and PgUp/PgDn act on.
+        let (border, border_type, name) = if focused {
+            (
+                Style::new().fg(Color::Cyan),
+                BorderType::Thick,
+                Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
+            )
+        } else {
+            (Style::new().fg(Color::DarkGray), BorderType::Plain, Style::new().fg(Color::Gray))
+        };
         let mut title = vec![
-            Span::raw(" "),
-            Span::styled(self.ch.label(), Style::new().add_modifier(Modifier::BOLD)),
-            Span::raw(" "),
+            Span::styled(format!(" {} ", self.ch.label()), name),
             Span::styled(mark, Style::new().fg(color)),
             Span::raw(" "),
         ];
@@ -607,7 +616,7 @@ impl Pane {
             title.push(Span::raw(" "));
         }
         let title = Line::from(title);
-        let block = Block::bordered().title(title).border_style(border);
+        let block = Block::bordered().border_type(border_type).title(title).border_style(border);
         let inner = block.inner(area);
         let width = usize::from(inner.width.max(1));
         let mut view = View { inner, ..Default::default() };
@@ -1081,6 +1090,25 @@ mod tests {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
     }
 
+    #[test]
+    fn focused_column_name_is_highlighted() {
+        let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false);
+        let bg_at = |app: &mut App, needle: &str| {
+            let mut t = Terminal::new(TestBackend::new(60, 8)).unwrap();
+            t.draw(|f| app.draw(f)).unwrap();
+            let buf = t.backend().buffer();
+            let x = (0..60).find(|&x| buf[(x, 0)].symbol() == needle).unwrap();
+            buf[(x, 0)].bg
+        };
+        assert_eq!(bg_at(&mut app, "元"), Color::Cyan);
+        assert_ne!(bg_at(&mut app, "秘"), Color::Cyan);
+        let s = screen(&mut app, 60, 8);
+        assert!(s.starts_with("┏ 元宝") && s.contains("┓┌ 秘塔"), "thick border on the focused column: {s}");
+        app.handle(key(KeyCode::Tab));
+        assert_ne!(bg_at(&mut app, "元"), Color::Cyan);
+        assert_eq!(bg_at(&mut app, "秘"), Color::Cyan);
+    }
+
     fn ctrl(c: char) -> Event {
         Event::Key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::CONTROL))
     }
@@ -1374,7 +1402,7 @@ mod tests {
         assert_eq!(app.solo_channel(), Some(Channel::Metaso));
         let s = screen(&mut app, 60, 10);
         assert!(s.contains("秘塔") && !s.contains("元宝") && !s.contains("Kimi"), "{s}");
-        assert!(s.lines().next().unwrap().starts_with("┌ 秘塔") && s.lines().next().unwrap().ends_with('┐'), "full width: {s}");
+        assert!(s.lines().next().unwrap().starts_with("┏ 秘塔") && s.lines().next().unwrap().ends_with('┓'), "full width: {s}");
         assert!(s.contains("ask 秘塔 only"), "{s}");
         // Only the shown channel gets the next question.
         app.begin("q2");
