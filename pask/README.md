@@ -24,9 +24,9 @@ Or build it with `cargo build --release` and run `./target/release/pask`.
 
 ```bash
 pask                                        # TUI with an empty input box
-pask -q 'Rust 的所有权是什么'                  # TUI, first question already asked
+pask 'Rust 的所有权是什么'                     # TUI, first question already asked (same as -q '...')
 echo '解读一下 Rust 的 owner 机制' | pask      # the same, question from stdin
-pask -c glm,kimi -q '什么是 RAII'             # only these channels
+pask -c glm,kimi 什么是 RAII                  # only these channels; several words are joined
 pask login kimi                             # log in once for a channel that needs it
 pask -o json -q '1+1=?' | jq -c 'select(.type == "answer")'   # one JSON event per line
 ```
@@ -40,7 +40,7 @@ The first question comes from `-q`. Without `-q`, when stdin is not a terminal, 
 pask picks one of two views:
 
 - **TUI** when stdout is a terminal, unless `--no-tui` or a JSON `-o` is given. With stdin piped, keys are read from the terminal (`/dev/tty`), so `echo question | pask` still opens the TUI.
-- **Line mode** otherwise, for example `pask -q ... | jq`. It prints answers in the `-o` format and reads follow-up questions one per line: from stdin when it is piped and `-q` is given, or else from the prompt.
+- **Line mode** otherwise, for example `pask -q ... | jq`. It prints answers in the `-o` format and reads follow-up questions one per line: from stdin when it is piped and a question is given (as words or `-q`), or else from the prompt. A lone `login` or `logout` word is the subcommand; ask that with `-q`.
 
 These commands work in both views:
 

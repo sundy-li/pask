@@ -83,6 +83,10 @@ impl Channel {
 #[derive(Parser)]
 #[command(version)]
 struct Cli {
+    /// First question, the same as `-q`; several words are joined with spaces. A single
+    /// `login` or `logout` is the subcommand, so ask that with `-q`.
+    #[arg(value_name = "QUESTION", conflicts_with = "question")]
+    words: Vec<String>,
     /// First question. Without it, pask reads the question from stdin when stdin is not a
     /// terminal, and otherwise starts at an empty prompt. With it, the line mode reads
     /// follow-up questions from stdin, one per line.
@@ -146,8 +150,9 @@ async fn main() -> Result<()> {
     }
     let stdin_tty = std::io::stdin().is_terminal();
     let tui = use_tui(cli.no_tui, cli.output, std::io::stdout().is_terminal(), stdin_tty || keyboard_available());
-    let first = match &cli.question {
-        Some(q) => Some(q.clone()),
+    let question = cli.question.clone().or_else(|| (!cli.words.is_empty()).then(|| cli.words.join(" ")));
+    let first = match question {
+        Some(q) => Some(q),
         None if !stdin_tty => {
             let mut s = String::new();
             std::io::stdin().read_to_string(&mut s).context("read the question from stdin")?;
@@ -442,9 +447,17 @@ mod tests {
     }
 
     #[test]
-    fn question_flag_replaces_positional_args() {
+    fn question_is_a_flag_or_the_positional_words() {
         let cli = Cli::try_parse_from(["pask", "-q", "1+1", "-c", "qq"]).unwrap();
         assert_eq!(cli.question.as_deref(), Some("1+1"));
-        assert!(Cli::try_parse_from(["pask", "1+1"]).is_err());
+        let cli = Cli::try_parse_from(["pask", "-c", "qq", "Rust 的所有权", "是什么"]).unwrap();
+        assert_eq!(cli.words, ["Rust 的所有权", "是什么"]);
+        assert!(cli.command.is_none());
+        assert!(Cli::try_parse_from(["pask", "-q", "a", "b"]).is_err());
+        let cli = Cli::try_parse_from(["pask", "login", "kimi"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Login { channel: Channel::Kimi, .. })));
+        let cli = Cli::try_parse_from(["pask", "--config", "/tmp/x.toml", "logout", "glm"]).unwrap();
+        assert!(matches!(cli.command, Some(Command::Logout { channel: Channel::Glm })));
+        assert!(Cli::try_parse_from(["pask", "login 是什么"]).unwrap().command.is_none());
     }
 }
