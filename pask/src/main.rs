@@ -40,7 +40,7 @@ pub struct Answer {
     pub sources: Option<String>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum, serde::Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Channel {
     /// 元宝搜索 AI mode (so.qq.com)
@@ -344,34 +344,36 @@ impl Clients {
         m.into()
     }
 
-    /// Starts asking `q` on every channel. Each future yields one channel's answer;
-    /// text goes to `on_delta` as it arrives.
+    /// Starts asking `q` on every channel, or only on `only`. Each future yields one
+    /// channel's answer; text goes to `on_delta` as it arrives.
     pub fn ask_each<'a>(
         &'a mut self,
         q: &'a str,
         on_delta: &'a dyn Fn(Channel, &str),
+        only: Option<Channel>,
     ) -> FuturesUnordered<Pending<'a>> {
         let tasks: FuturesUnordered<Pending> = FuturesUnordered::new();
-        if let Some(c) = &mut self.qq {
+        let asked = |ch: Channel| only.is_none_or(|o| o == ch);
+        if let Some(c) = self.qq.as_mut().filter(|_| asked(Channel::Qq)) {
             tasks.push(Box::pin(async move { (Channel::Qq, c.ask(q, &mut |d| on_delta(Channel::Qq, d)).await) }));
         }
-        if let Some(c) = &mut self.metaso {
+        if let Some(c) = self.metaso.as_mut().filter(|_| asked(Channel::Metaso)) {
             let ch = Channel::Metaso;
             tasks.push(Box::pin(async move { (ch, c.ask(q, &mut |d| on_delta(ch, d)).await) }));
         }
-        if let Some(c) = &mut self.glm {
+        if let Some(c) = self.glm.as_mut().filter(|_| asked(Channel::Glm)) {
             let ch = Channel::Glm;
             tasks.push(Box::pin(async move { (ch, c.ask(q, &mut |d| on_delta(ch, d)).await) }));
         }
-        if let Some(c) = &mut self.kimi {
+        if let Some(c) = self.kimi.as_mut().filter(|_| asked(Channel::Kimi)) {
             let ch = Channel::Kimi;
             tasks.push(Box::pin(async move { (ch, c.ask(q, &mut |d| on_delta(ch, d)).await) }));
         }
-        if let Some(c) = &mut self.kagi {
+        if let Some(c) = self.kagi.as_mut().filter(|_| asked(Channel::Kagi)) {
             let ch = Channel::Kagi;
             tasks.push(Box::pin(async move { (ch, c.ask(q, &mut |d| on_delta(ch, d)).await) }));
         }
-        for (ch, why) in &self.failed {
+        for (ch, why) in self.failed.iter().filter(|(ch, _)| asked(*ch)) {
             let (ch, why) = (*ch, why.clone());
             tasks.push(Box::pin(async move { (ch, Err(anyhow::anyhow!(why))) }));
         }
@@ -384,7 +386,7 @@ impl Clients {
 async fn ask_all(clients: &mut Clients, q: &str, out: &RefCell<Output>) {
     let on_delta = |ch, d: &str| out.borrow_mut().delta(ch, d);
     let channels = clients.channels();
-    let mut tasks = clients.ask_each(q, &on_delta);
+    let mut tasks = clients.ask_each(q, &on_delta, None);
     out.borrow_mut().begin(q, &channels);
     let mut interrupted = false;
     loop {
@@ -428,6 +430,15 @@ mod tests {
         assert!(!use_tui(false, None, true, false), "no terminal for keys");
         assert!(!use_tui(false, Some(Format::Json), true, true));
         assert!(!use_tui(false, Some(Format::StreamJson), true, true));
+    }
+
+    #[test]
+    fn ask_each_can_ask_one_channel() {
+        let mut c = Clients { failed: vec![(Channel::Qq, "a".into()), (Channel::Kimi, "b".into())], ..Default::default() };
+        let on_delta = |_: Channel, _: &str| {};
+        assert_eq!(c.ask_each("q", &on_delta, None).len(), 2);
+        assert_eq!(c.ask_each("q", &on_delta, Some(Channel::Kimi)).len(), 1);
+        assert_eq!(c.ask_each("q", &on_delta, Some(Channel::Glm)).len(), 0);
     }
 
     #[test]

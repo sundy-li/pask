@@ -27,7 +27,7 @@ use crate::{Answer, Channel, Clients};
 /// Lines one wheel tick scrolls.
 const WHEEL_LINES: i32 = 3;
 
-const HELP: &str = "Enter send · Tab / click switch column · wheel ↑↓ PgUp PgDn scroll · /new new conversation · Ctrl-C stop / quit";
+const HELP: &str = "Enter send · click a link to open · drag or double-click to copy · Ctrl-O this column only · wheel PgUp PgDn scroll · Tab column · /new · Ctrl-C stop / quit";
 
 pub async fn run(mut clients: Clients, first: Option<String>, live: bool, sources: bool) -> Result<()> {
     let app = RefCell::new(App::new(&clients.channels(), live, sources));
@@ -56,6 +56,16 @@ async fn event_loop(
                     app.borrow_mut().new_conversation();
                 }
                 "/help" => app.borrow_mut().notice = Some(HELP.into()),
+                "/all" => app.borrow_mut().set_solo(None),
+                _ if q == "/only" || q.starts_with("/only ") => {
+                    let mut a = app.borrow_mut();
+                    let name = q["/only".len()..].trim();
+                    let i = if name.is_empty() { Some(a.focus) } else { a.pane_named(name) };
+                    match i {
+                        Some(i) => a.set_solo(Some(i)),
+                        None => a.notice = Some(format!("no channel {name} in this run")),
+                    }
+                }
                 _ => {
                     if ask_turn(term, &mut events, clients, &q, app).await? {
                         return Ok(());
@@ -65,10 +75,11 @@ async fn event_loop(
         }
         term.draw(|f| app.borrow_mut().draw(f))?;
         let Some(ev) = events.next().await else { return Ok(()) };
-        match app.borrow_mut().handle(ev?) {
+        let action = app.borrow_mut().handle(ev?);
+        match app.borrow_mut().effect(action) {
             Action::Submit(q) => pending = Some(q),
             Action::Quit | Action::Stop => return Ok(()),
-            Action::None => {}
+            _ => {}
         }
     }
 }
@@ -83,8 +94,9 @@ async fn ask_turn(
     app: &RefCell<App>,
 ) -> Result<bool> {
     app.borrow_mut().begin(q);
+    let only = app.borrow().solo_channel();
     let on_delta = |ch, d: &str| app.borrow_mut().delta(ch, d);
-    let mut tasks = clients.ask_each(q, &on_delta);
+    let mut tasks = clients.ask_each(q, &on_delta, only);
     // Deltas arrive inside the channel futures; redraw on a timer to show them.
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let mut quit = false;
@@ -96,14 +108,17 @@ async fn ask_turn(
                 None => break,
             },
             ev = events.next() => match ev {
-                Some(ev) => match app.borrow_mut().handle(ev?) {
-                    Action::Stop => break,
-                    Action::Quit => {
-                        quit = true;
-                        break;
+                Some(ev) => {
+                    let action = app.borrow_mut().handle(ev?);
+                    match app.borrow_mut().effect(action) {
+                        Action::Stop => break,
+                        Action::Quit => {
+                            quit = true;
+                            break;
+                        }
+                        _ => {}
                     }
-                    Action::Submit(_) | Action::None => {}
-                },
+                }
                 None => break,
             },
             _ = tick.tick() => {}
@@ -121,7 +136,30 @@ enum Action {
     /// Stop the answers still coming (Ctrl-C while answering).
     Stop,
     Quit,
+    /// Put this text on the clipboard.
+    Copy(String),
+    /// Open this URL in the default browser.
+    Open(String),
 }
+
+/// A text selection in one pane, between two (logical line, char) points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Selection {
+    pane: usize,
+    anchor: (usize, usize),
+    head: (usize, usize),
+    dragged: bool,
+}
+
+impl Selection {
+    /// The selected range, first point first; both ends included.
+    fn range(&self) -> ((usize, usize), (usize, usize)) {
+        if self.anchor <= self.head { (self.anchor, self.head) } else { (self.head, self.anchor) }
+    }
+}
+
+/// Two clicks this close together on one answer copy the whole answer.
+const DOUBLE_CLICK: Duration = Duration::from_millis(400);
 
 struct App {
     panes: Vec<Pane>,
@@ -135,6 +173,11 @@ struct App {
     notice: Option<String>,
     /// Tests freeze the time shown in titles; `None` is the real clock.
     clock: Option<Instant>,
+    /// Show only this pane, full width, and ask only its channel.
+    solo: Option<usize>,
+    sel: Option<Selection>,
+    /// The last plain click: when, which pane, which logical line.
+    last_click: Option<(Instant, usize, usize)>,
 }
 
 struct Pane {
@@ -147,6 +190,33 @@ struct Pane {
     max_scroll: u16,
     height: u16,
     area: Rect,
+    /// Set by `draw`: what is on screen, for mouse events.
+    view: View,
+}
+
+/// A pane's text as last drawn: unwrapped lines, and the screen rows they wrap into.
+#[derive(Default)]
+struct View {
+    lines: Vec<ViewLine>,
+    rows: Vec<Row>,
+    inner: Rect,
+}
+
+struct ViewLine {
+    chars: Vec<char>,
+    style: Style,
+    /// The block (turn) the line belongs to.
+    block: Option<usize>,
+    /// Char ranges of the URLs in the line.
+    links: Vec<(usize, usize)>,
+}
+
+/// One screen row: chars `start..end` of line `line`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Row {
+    line: usize,
+    start: usize,
+    end: usize,
 }
 
 enum Entry {
@@ -192,14 +262,61 @@ impl App {
     fn new(channels: &[Channel], live: bool, sources: bool) -> Self {
         let panes = channels
             .iter()
-            .map(|&ch| Pane { ch, blocks: vec![], scroll: None, max_scroll: 0, height: 0, area: Rect::default() })
+            .map(|&ch| Pane {
+                ch,
+                blocks: vec![],
+                scroll: None,
+                max_scroll: 0,
+                height: 0,
+                area: Rect::default(),
+                view: View::default(),
+            })
             .collect();
-        Self { panes, focus: 0, input: Input::default(), busy: false, live, sources, notice: None, clock: None }
+        Self {
+            panes,
+            focus: 0,
+            input: Input::default(),
+            busy: false,
+            live,
+            sources,
+            notice: None,
+            clock: None,
+            solo: None,
+            sel: None,
+            last_click: None,
+        }
+    }
+
+    /// The channel asked alone, in single-column mode.
+    fn solo_channel(&self) -> Option<Channel> {
+        self.solo.and_then(|i| self.panes.get(i)).map(|p| p.ch)
+    }
+
+    /// The pane of the channel called `name` (its id such as `kimi`, or its label).
+    fn pane_named(&self, name: &str) -> Option<usize> {
+        self.panes.iter().position(|p| p.ch.id().eq_ignore_ascii_case(name) || p.ch.label() == name)
+    }
+
+    /// Shows and asks only pane `i`, or every pane again with `None`.
+    fn set_solo(&mut self, i: Option<usize>) {
+        self.solo = i.filter(|&i| i < self.panes.len());
+        self.sel = None;
+        self.notice = Some(match self.solo {
+            Some(i) => {
+                self.focus = i;
+                format!("only {} now; Ctrl-O or /all for every channel, Tab for the next one", self.panes[i].ch.label())
+            }
+            None => "every channel now".into(),
+        });
     }
 
     fn begin(&mut self, question: &str) {
         self.busy = true;
-        for p in &mut self.panes {
+        let solo = self.solo;
+        for (i, p) in self.panes.iter_mut().enumerate() {
+            if solo.is_some_and(|s| s != i) {
+                continue;
+            }
             p.blocks.push(Entry::Turn(Turn {
                 question: question.into(),
                 text: String::new(),
@@ -269,28 +386,103 @@ impl App {
                 self.input.insert_str(&s.replace(['\r', '\n'], " "));
                 Action::None
             }
-            Event::Mouse(m) => {
-                self.mouse(m);
-                Action::None
-            }
+            Event::Mouse(m) => self.mouse(m),
             _ => Action::None,
         }
     }
 
-    /// The wheel scrolls the column under the pointer; a click focuses it.
-    fn mouse(&mut self, m: MouseEvent) {
+    /// Mouse: the wheel scrolls the column under the pointer; a click focuses it and
+    /// opens the link under it; a drag selects text and copies it; a double-click copies
+    /// the whole answer.
+    fn mouse(&mut self, m: MouseEvent) -> Action {
         let at = Position::new(m.column, m.row);
-        let Some(i) = self.panes.iter().position(|p| p.area.contains(at)) else { return };
+        let pane_at = self.panes.iter().position(|p| p.area.contains(at));
         match m.kind {
-            MouseEventKind::ScrollUp => self.scroll_pane(i, -WHEEL_LINES),
-            MouseEventKind::ScrollDown => self.scroll_pane(i, WHEEL_LINES),
-            MouseEventKind::Down(MouseButton::Left) => self.focus = i,
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                if let Some(i) = pane_at {
+                    self.scroll_pane(i, if m.kind == MouseEventKind::ScrollUp { -WHEEL_LINES } else { WHEEL_LINES });
+                }
+            }
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.sel = None;
+                let Some(i) = pane_at else { return Action::None };
+                self.focus = i;
+                if let Some((line, ch, _)) = self.panes[i].hit(m.column, m.row, false) {
+                    self.sel = Some(Selection { pane: i, anchor: (line, ch), head: (line, ch), dragged: false });
+                }
+            }
+            MouseEventKind::Drag(MouseButton::Left) => {
+                let Some(mut sel) = self.sel else { return Action::None };
+                // Dragging past the top or bottom scrolls the pane.
+                let inner = self.panes[sel.pane].view.inner;
+                if m.row < inner.y {
+                    self.scroll_pane(sel.pane, -1);
+                } else if m.row >= inner.y + inner.height {
+                    self.scroll_pane(sel.pane, 1);
+                }
+                if let Some((line, ch, _)) = self.panes[sel.pane].hit(m.column, m.row, true) {
+                    sel.head = (line, ch);
+                    sel.dragged = true;
+                    self.sel = Some(sel);
+                }
+            }
+            MouseEventKind::Up(MouseButton::Left) => {
+                let Some(sel) = self.sel else { return Action::None };
+                let pane = &self.panes[sel.pane];
+                if sel.dragged && sel.anchor != sel.head {
+                    // The highlight stays until the next click or key.
+                    return Action::Copy(pane.text_between(sel.range()));
+                }
+                self.sel = None;
+                let (line, ch) = sel.anchor;
+                let block = pane.view.lines.get(line).and_then(|l| l.block);
+                let double = self.last_click.is_some_and(|(t, p, l)| {
+                    t.elapsed() < DOUBLE_CLICK && p == sel.pane && pane.view.lines.get(l).and_then(|l| l.block) == block
+                });
+                if double {
+                    self.last_click = None;
+                    if let Some(Entry::Turn(t)) = block.and_then(|b| pane.blocks.get(b))
+                        && !t.text.trim().is_empty()
+                    {
+                        return Action::Copy(t.text.trim().to_string());
+                    }
+                    return Action::None;
+                }
+                self.last_click = Some((Instant::now(), sel.pane, line));
+                if let Some(url) = pane.link_at(line, ch) {
+                    return Action::Open(url);
+                }
+            }
             _ => {}
+        }
+        Action::None
+    }
+
+    /// Carries out the actions that reach outside the TUI; passes the others on.
+    fn effect(&mut self, a: Action) -> Action {
+        match a {
+            Action::Copy(text) => {
+                let lines = text.lines().count().max(1);
+                self.notice = Some(match copy_to_clipboard(&text) {
+                    Ok(()) => format!("copied {lines} line(s), {} chars", text.chars().count()),
+                    Err(e) => format!("copy failed: {e:#}"),
+                });
+                Action::None
+            }
+            Action::Open(url) => {
+                self.notice = Some(match open_url(&url) {
+                    Ok(()) => format!("opened {url}"),
+                    Err(e) => format!("could not open {url}: {e:#}"),
+                });
+                Action::None
+            }
+            a => a,
         }
     }
 
     fn key(&mut self, k: KeyEvent) -> Action {
         self.notice = None;
+        self.sel = None;
         let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
         match k.code {
             KeyCode::Char('c') if ctrl => return if self.busy { Action::Stop } else { Action::Quit },
@@ -304,9 +496,18 @@ impl App {
                     return Action::Submit(q);
                 }
             }
-            KeyCode::Tab if !self.panes.is_empty() => self.focus = (self.focus + 1) % self.panes.len(),
-            KeyCode::BackTab if !self.panes.is_empty() => {
-                self.focus = (self.focus + self.panes.len() - 1) % self.panes.len();
+            KeyCode::Char('o') if ctrl => {
+                let next = if self.solo.is_some() { None } else { Some(self.focus) };
+                self.set_solo(next);
+            }
+            KeyCode::Tab | KeyCode::BackTab if !self.panes.is_empty() => {
+                let n = self.panes.len();
+                let step = if k.code == KeyCode::Tab { 1 } else { n - 1 };
+                self.focus = (self.focus + step) % n;
+                // In single-column mode Tab moves to the next channel.
+                if self.solo.is_some() {
+                    self.set_solo(Some(self.focus));
+                }
             }
             KeyCode::Up => self.scroll(-1),
             KeyCode::Down => self.scroll(1),
@@ -337,9 +538,21 @@ impl App {
     fn draw(&mut self, f: &mut Frame) {
         let [top, input, status] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(3), Constraint::Length(1)]).areas(f.area());
-        let cols = Layout::horizontal(vec![Constraint::Fill(1); self.panes.len().max(1)]).split(top);
-        for (i, (p, &area)) in self.panes.iter_mut().zip(cols.iter()).enumerate() {
-            p.draw(f, area, i == self.focus, self.clock.unwrap_or_else(Instant::now), self.live, self.sources);
+        let now = self.clock.unwrap_or_else(Instant::now);
+        let shown: Vec<usize> = match self.solo {
+            Some(i) => vec![i],
+            None => (0..self.panes.len()).collect(),
+        };
+        let cols = Layout::horizontal(vec![Constraint::Fill(1); shown.len().max(1)]).split(top);
+        for (i, p) in self.panes.iter_mut().enumerate() {
+            let Some(k) = shown.iter().position(|&s| s == i) else {
+                // Hidden in single-column mode: nothing on screen to click.
+                p.area = Rect::default();
+                p.view.inner = Rect::default();
+                continue;
+            };
+            let sel = self.sel.filter(|s| s.pane == i).map(|s| s.range());
+            p.draw(f, cols[k], i == self.focus, now, self.live, self.sources, sel);
         }
         self.draw_input(f, input);
         let status_text = self.notice.as_deref().unwrap_or(HELP);
@@ -347,7 +560,11 @@ impl App {
     }
 
     fn draw_input(&self, f: &mut Frame, area: Rect) {
-        let title = if self.busy { " answering… (Ctrl-C to stop) " } else { " ask " };
+        let title = match (self.busy, self.solo_channel()) {
+            (true, _) => " answering… (Ctrl-C to stop) ".to_string(),
+            (false, Some(ch)) => format!(" ask {} only (Ctrl-O for all) ", ch.label()),
+            (false, None) => " ask ".to_string(),
+        };
         let block = Block::bordered().title(title).border_style(Style::new().fg(Color::Cyan));
         let inner = block.inner(area);
         let (shown, x) = self.input.view(inner.width);
@@ -357,7 +574,17 @@ impl App {
 }
 
 impl Pane {
-    fn draw(&mut self, f: &mut Frame, area: Rect, focused: bool, now: Instant, live: bool, sources: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn draw(
+        &mut self,
+        f: &mut Frame,
+        area: Rect,
+        focused: bool,
+        now: Instant,
+        live: bool,
+        sources: bool,
+        sel: Option<((usize, usize), (usize, usize))>,
+    ) {
         let (mark, color) = match self.blocks.last() {
             Some(Entry::Turn(t)) => match t.state {
                 TurnState::Answering => ("…", Color::Yellow),
@@ -383,30 +610,90 @@ impl Pane {
         let block = Block::bordered().title(title).border_style(border);
         let inner = block.inner(area);
         let width = usize::from(inner.width.max(1));
-        let lines: Vec<Line> = self
-            .lines(live, sources)
-            .into_iter()
-            .flat_map(|(text, style)| wrap(&text, width).into_iter().map(move |l| Line::styled(l, style)))
-            .collect();
-        let total = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-        let para = Paragraph::new(lines);
+        let mut view = View { inner, ..Default::default() };
+        for (i, (text, style, block)) in self.lines(live, sources).into_iter().enumerate() {
+            let chars: Vec<char> = text.chars().collect();
+            view.rows.extend(wrap_ranges(&chars, width).into_iter().map(|(start, end)| Row { line: i, start, end }));
+            view.lines.push(ViewLine { links: find_links(&chars), chars, style, block });
+        }
+        let total = u16::try_from(view.rows.len()).unwrap_or(u16::MAX);
         self.height = inner.height;
         self.area = area;
         self.max_scroll = total.saturating_sub(inner.height);
-        let y = self.scroll.map_or(self.max_scroll, |s| s.min(self.max_scroll));
-        f.render_widget(para.scroll((y, 0)), inner);
+        let top = self.top();
+        let shown = view.rows.iter().skip(top).take(usize::from(inner.height));
+        let lines: Vec<Line> = shown.map(|r| render_row(&view.lines[r.line], r, sel)).collect();
+        f.render_widget(Paragraph::new(lines), inner);
         f.render_widget(block, area);
+        self.view = view;
     }
 
-    /// The pane's text as unwrapped lines with their style.
-    fn lines(&self, live: bool, sources: bool) -> Vec<(String, Style)> {
-        let dim = Style::new().fg(Color::DarkGray);
+    /// The first row on screen.
+    fn top(&self) -> usize {
+        usize::from(self.scroll.map_or(self.max_scroll, |s| s.min(self.max_scroll)))
+    }
+
+    /// The (line, char) under screen cell (`col`, `row`), and whether a char is there.
+    /// With `clamp`, points outside the text area snap to its nearest edge.
+    fn hit(&self, col: u16, row: u16, clamp: bool) -> Option<(usize, usize, bool)> {
+        let inner = self.view.inner;
+        if inner.height == 0 || inner.width == 0 {
+            return None;
+        }
+        if !clamp && !inner.contains(Position::new(col, row)) {
+            return None;
+        }
+        let y = row.clamp(inner.y, inner.y + inner.height - 1) - inner.y;
+        let r = self.top() + usize::from(y);
+        let rr = match self.view.rows.get(r) {
+            Some(rr) => rr,
+            None if clamp => self.view.rows.last()?,
+            None => return None,
+        };
+        let x = usize::from(col.saturating_sub(inner.x));
+        let chars = &self.view.lines[rr.line].chars;
+        let (mut used, mut i) = (0, rr.start);
+        while i < rr.end {
+            let w = chars[i].width().unwrap_or(0);
+            if used + w > x {
+                break;
+            }
+            used += w;
+            i += 1;
+        }
+        let on_text = i < rr.end;
+        Some((rr.line, i.min(rr.end.saturating_sub(1)).max(rr.start), on_text))
+    }
+
+    /// The URL covering char `ch` of line `line`, if any.
+    fn link_at(&self, line: usize, ch: usize) -> Option<String> {
+        let l = self.view.lines.get(line)?;
+        let &(s, e) = l.links.iter().find(|&&(s, e)| s <= ch && ch < e)?;
+        Some(l.chars[s..e].iter().collect())
+    }
+
+    /// The text between two points, both included, with the answer's own line breaks.
+    fn text_between(&self, (a, b): ((usize, usize), (usize, usize))) -> String {
         let mut out = vec![];
-        for b in &self.blocks {
+        for line in a.0..=b.0.min(self.view.lines.len().saturating_sub(1)) {
+            let chars = &self.view.lines[line].chars;
+            let from = if line == a.0 { a.1 } else { 0 }.min(chars.len());
+            let to = if line == b.0 { b.1 + 1 } else { chars.len() }.min(chars.len());
+            out.push(chars[from..to.max(from)].iter().collect::<String>());
+        }
+        out.join("\n")
+    }
+
+    /// The pane's text as unwrapped lines with their style and the block they belong to.
+    fn lines(&self, live: bool, sources: bool) -> Vec<(String, Style, Option<usize>)> {
+        let dim = Style::new().fg(Color::DarkGray);
+        let mut all = vec![];
+        for (bi, b) in self.blocks.iter().enumerate() {
+            let mut out: Vec<(String, Style)> = vec![];
             let t = match b {
                 Entry::Note(n) => {
-                    out.push((n.clone(), dim));
-                    out.push((String::new(), Style::new()));
+                    all.push((n.clone(), dim, None));
+                    all.push((String::new(), Style::new(), None));
                     continue;
                 }
                 Entry::Turn(t) => t,
@@ -433,8 +720,9 @@ impl Pane {
                 TurnState::Stopped => out.push(("(stopped)".into(), dim)),
             }
             out.push((String::new(), Style::new()));
+            all.extend(out.into_iter().map(|(t, s)| (t, s, Some(bi))));
         }
-        out
+        all
     }
 }
 
@@ -450,39 +738,165 @@ fn markdown_line(l: &str) -> (String, Style) {
 ///
 /// ratatui's own wrapper can return a line one column too wide when CJK text and spaces
 /// mix; the last wide char then covers the column border and diff redraws leave it broken.
+#[cfg(test)]
 fn wrap(s: &str, width: usize) -> Vec<String> {
-    let mut out = vec![];
-    let mut line = String::new();
-    let mut used = 0;
-    for c in s.chars() {
-        let w = c.width().unwrap_or(0);
-        if used + w > width && !line.is_empty() {
+    let chars: Vec<char> = s.chars().collect();
+    wrap_ranges(&chars, width).into_iter().map(|(a, b)| chars[a..b].iter().collect()).collect()
+}
+
+/// [`wrap`] as char ranges `start..end` of `chars`, one per row. A space where a row
+/// breaks belongs to no row.
+fn wrap_ranges(chars: &[char], width: usize) -> Vec<(usize, usize)> {
+    let w = |c: char| c.width().unwrap_or(0);
+    let mut rows = vec![];
+    let (mut start, mut used, mut i) = (0, 0, 0);
+    while i < chars.len() {
+        let c = chars[i];
+        if used + w(c) > width && i > start {
             let cut = if c.is_whitespace() {
                 None
             } else {
-                line.rfind(' ').filter(|&i| i > 0 && line[i + 1..].chars().all(|c| c.is_ascii_graphic()))
+                (start + 1..i).rev().find(|&j| chars[j] == ' ').filter(|&j| chars[j + 1..i].iter().all(char::is_ascii_graphic))
             };
             match cut {
-                Some(i) => {
-                    let rest = line[i + 1..].to_string();
-                    line.truncate(i);
-                    out.push(std::mem::replace(&mut line, rest));
-                    used = line.chars().map(|c| c.width().unwrap_or(0)).sum();
+                Some(j) => {
+                    rows.push((start, j));
+                    start = j + 1;
+                    used = chars[start..i].iter().map(|&c| w(c)).sum();
                 }
                 None => {
-                    out.push(std::mem::take(&mut line));
+                    rows.push((start, i));
+                    start = i;
                     used = 0;
                 }
             }
-            if c == ' ' && line.is_empty() {
+            if c == ' ' && start == i {
+                start = i + 1;
+                i += 1;
                 continue;
             }
         }
-        line.push(c);
-        used += w;
+        used += w(c);
+        i += 1;
     }
-    out.push(line);
+    rows.push((start, chars.len().max(start)));
+    rows
+}
+
+/// Char ranges of the `http://` and `https://` URLs in `chars`. A URL ends at whitespace,
+/// a non-ASCII char or `<>"|`; trailing punctuation and unbalanced `)` `]` are left out.
+fn find_links(chars: &[char]) -> Vec<(usize, usize)> {
+    let starts = |i: usize, p: &str| p.chars().enumerate().all(|(k, c)| chars.get(i + k) == Some(&c));
+    let url_char = |c: char| c.is_ascii_graphic() && !"<>\"`{}|\\^".contains(c);
+    let mut out = vec![];
+    let mut i = 0;
+    while i < chars.len() {
+        let prefix = if starts(i, "https://") { 8 } else if starts(i, "http://") { 7 } else { 0 };
+        if prefix == 0 {
+            i += 1;
+            continue;
+        }
+        let mut e = i;
+        while e < chars.len() && url_char(chars[e]) {
+            e += 1;
+        }
+        loop {
+            let count = |c: char| chars[i..e].iter().filter(|&&x| x == c).count();
+            match chars[e - 1] {
+                '.' | ',' | ';' | ':' | '!' | '?' | '*' | '\'' => e -= 1,
+                ')' if count('(') < count(')') => e -= 1,
+                ']' if count('[') < count(']') => e -= 1,
+                _ => break,
+            }
+            if e <= i + prefix {
+                break;
+            }
+        }
+        if e > i + prefix {
+            out.push((i, e));
+        }
+        i = e.max(i + 1);
+    }
     out
+}
+
+/// One screen row, with links underlined and the selection reversed.
+fn render_row(l: &ViewLine, r: &Row, sel: Option<((usize, usize), (usize, usize))>) -> Line<'static> {
+    let sel = sel.and_then(|(a, b)| {
+        (a.0 <= r.line && r.line <= b.0).then(|| {
+            let from = if r.line == a.0 { a.1 } else { 0 };
+            let to = if r.line == b.0 { b.1 + 1 } else { usize::MAX };
+            (from, to)
+        })
+    });
+    let mut cuts = vec![r.start, r.end];
+    for &(s, e) in l.links.iter().chain(sel.iter()) {
+        cuts.extend([s, e].into_iter().filter(|&x| r.start < x && x < r.end));
+    }
+    cuts.sort_unstable();
+    cuts.dedup();
+    let link = Style::new().fg(Color::LightBlue).add_modifier(Modifier::UNDERLINED);
+    let spans: Vec<Span> = cuts
+        .windows(2)
+        .map(|w| {
+            let (a, b) = (w[0], w[1]);
+            let mut style = l.style;
+            if l.links.iter().any(|&(s, e)| s <= a && b <= e) {
+                style = style.patch(link);
+            }
+            if sel.is_some_and(|(s, e)| s <= a && b <= e) {
+                style = style.add_modifier(Modifier::REVERSED);
+            }
+            Span::styled(l.chars[a..b].iter().collect::<String>(), style)
+        })
+        .collect();
+    Line::from(spans)
+}
+
+/// Puts `text` on the system clipboard: pbcopy on macOS, wl-copy / xclip / xsel elsewhere,
+/// and the OSC 52 escape (which most terminals turn into a clipboard write) as a fallback.
+fn copy_to_clipboard(text: &str) -> Result<()> {
+    use std::io::Write as _;
+    use std::process::{Command, Stdio};
+    let tools: &[(&str, &[&str])] = if cfg!(target_os = "macos") {
+        &[("pbcopy", &[])]
+    } else {
+        &[("wl-copy", &[]), ("xclip", &["-selection", "clipboard"]), ("xsel", &["--clipboard", "--input"])]
+    };
+    for (cmd, args) in tools {
+        let Ok(mut child) =
+            Command::new(cmd).args(*args).stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()
+        else {
+            continue;
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        if child.wait().is_ok_and(|s| s.success()) {
+            return Ok(());
+        }
+    }
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(text);
+    let mut out = stdout();
+    write!(out, "\x1b]52;c;{b64}\x07")?;
+    out.flush()?;
+    Ok(())
+}
+
+/// Opens an http(s) URL in the default browser.
+fn open_url(url: &str) -> Result<()> {
+    if !(url.starts_with("https://") || url.starts_with("http://")) {
+        anyhow::bail!("not a web link");
+    }
+    let opener = if cfg!(target_os = "macos") { "open" } else { "xdg-open" };
+    std::process::Command::new(opener)
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()?;
+    Ok(())
 }
 
 /// A one-line text field with readline (emacs-mode) keys. `cursor` counts chars.
@@ -853,6 +1267,129 @@ mod tests {
         assert_eq!(app.input.text, "b");
         app.handle(ctrl('d'));
         assert_eq!(app.handle(ctrl('d')), Action::Quit);
+    }
+
+    fn mouse(kind: MouseEventKind, column: u16, row: u16) -> Event {
+        Event::Mouse(MouseEvent { kind, column, row, modifiers: KeyModifiers::NONE })
+    }
+
+    /// The screen cell of char `ch` of the first row showing `needle`.
+    fn cell_of(app: &App, pane: usize, needle: &str) -> (u16, u16) {
+        let p = &app.panes[pane];
+        let top = p.top();
+        for (k, r) in p.view.rows.iter().enumerate().skip(top) {
+            let text: String = p.view.lines[r.line].chars[r.start..r.end].iter().collect();
+            if let Some(b) = text.find(needle) {
+                let x: usize = text[..b].chars().map(|c| c.width().unwrap_or(0)).sum();
+                return (p.view.inner.x + x as u16, p.view.inner.y + (k - top) as u16);
+            }
+        }
+        panic!("{needle} not on screen")
+    }
+
+    #[test]
+    fn finds_links_in_answers() {
+        let links = |s: &str| {
+            let c: Vec<char> = s.chars().collect();
+            find_links(&c).into_iter().map(|(a, b)| c[a..b].iter().collect::<String>()).collect::<Vec<_>>()
+        };
+        assert_eq!(links("- 5nd: https://www.5nd.com/ting/6862.html [citation:3]"), ["https://www.5nd.com/ting/6862.html"]);
+        assert_eq!(links("QQ: http://y.qq.com/n/ryqq_v2/album/001PdxJf2nqjIX【turn1search2】"), ["http://y.qq.com/n/ryqq_v2/album/001PdxJf2nqjIX"]);
+        assert_eq!(links("[a](https://a.cn/x_(1)) and **https://b.cn/y**."), ["https://a.cn/x_(1)", "https://b.cn/y"]);
+        assert_eq!(links("see https://kuwo.cn/p/1 | 免登录"), ["https://kuwo.cn/p/1"]);
+        assert!(links("tools://web_search:1#6 and https:// alone").is_empty());
+    }
+
+    #[test]
+    fn clicking_any_row_of_a_wrapped_link_opens_all_of_it() {
+        let mut app = App::new(&[Channel::Qq], true, false);
+        app.begin("q");
+        let url = "https://music.apple.com/cn/album/1756892005";
+        app.delta(Channel::Qq, &format!("专辑页：{url}【turn1search6】"));
+        screen(&mut app, 24, 12);
+        // The link wraps; click the first cell of the last row it covers.
+        let p = &app.panes[0];
+        let (link_line, (ls, le)) =
+            p.view.lines.iter().enumerate().find_map(|(i, l)| l.links.first().map(|&r| (i, r))).unwrap();
+        let rows: Vec<usize> = (0..p.view.rows.len())
+            .filter(|&k| p.view.rows[k].line == link_line && p.view.rows[k].start < le && ls < p.view.rows[k].end)
+            .collect();
+        assert!(rows.len() >= 2, "the link should wrap");
+        let last = *rows.last().unwrap();
+        let (x, y) = (p.view.inner.x, p.view.inner.y + (last - p.top()) as u16);
+        assert_eq!(app.handle(mouse(MouseEventKind::Down(MouseButton::Left), x, y)), Action::None);
+        assert_eq!(app.handle(mouse(MouseEventKind::Up(MouseButton::Left), x, y)), Action::Open(url.into()));
+        // Plain text opens nothing.
+        let (x, y) = cell_of(&app, 0, "专辑");
+        std::thread::sleep(DOUBLE_CLICK);
+        app.handle(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        assert_eq!(app.handle(mouse(MouseEventKind::Up(MouseButton::Left), x, y)), Action::None);
+    }
+
+    #[test]
+    fn dragging_copies_with_the_answers_own_line_breaks() {
+        let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false);
+        app.begin("q");
+        app.delta(Channel::Metaso, "第一行很长很长很长很长很长很长很长\n第二行");
+        screen(&mut app, 40, 14);
+        let (x0, y0) = cell_of(&app, 1, "第一行");
+        let (x1, y1) = cell_of(&app, 1, "第二行");
+        app.handle(mouse(MouseEventKind::Down(MouseButton::Left), x0, y0));
+        app.handle(mouse(MouseEventKind::Drag(MouseButton::Left), x1 + 4, y1));
+        let got = app.handle(mouse(MouseEventKind::Up(MouseButton::Left), x1 + 4, y1));
+        // The soft wraps of the first line are gone; the real break stays.
+        assert_eq!(got, Action::Copy("第一行很长很长很长很长很长很长很长\n第二行".into()));
+        let s = screen(&mut app, 40, 14);
+        assert!(s.contains("第二行"), "{s}");
+        assert!(app.sel.is_some(), "the highlight stays after copying");
+        app.handle(key(KeyCode::Char('x')));
+        assert!(app.sel.is_none());
+    }
+
+    #[test]
+    fn double_click_copies_the_whole_answer() {
+        let mut app = App::new(&[Channel::Qq], true, false);
+        app.begin("q");
+        app.delta(Channel::Qq, "答案第一段\n\n答案第二段");
+        app.answer(Channel::Qq, Ok(Answer { text: "答案第一段\n\n答案第二段".into(), ..Default::default() }));
+        app.end();
+        screen(&mut app, 40, 12);
+        let (x, y) = cell_of(&app, 0, "第二段");
+        for _ in 0..1 {
+            app.handle(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+            assert_eq!(app.handle(mouse(MouseEventKind::Up(MouseButton::Left), x, y)), Action::None);
+        }
+        app.handle(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        let got = app.handle(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        assert_eq!(got, Action::Copy("答案第一段\n\n答案第二段".into()));
+    }
+
+    #[test]
+    fn single_column_mode_shows_and_asks_one_channel() {
+        let mut app = App::new(&[Channel::Qq, Channel::Metaso, Channel::Kimi], true, false);
+        app.begin("q1");
+        app.end();
+        app.handle(key(KeyCode::Tab));
+        assert_eq!(app.handle(ctrl('o')), Action::None);
+        assert_eq!(app.solo_channel(), Some(Channel::Metaso));
+        let s = screen(&mut app, 60, 10);
+        assert!(s.contains("秘塔") && !s.contains("元宝") && !s.contains("Kimi"), "{s}");
+        assert!(s.lines().next().unwrap().starts_with("┌ 秘塔") && s.lines().next().unwrap().ends_with('┐'), "full width: {s}");
+        assert!(s.contains("ask 秘塔 only"), "{s}");
+        // Only the shown channel gets the next question.
+        app.begin("q2");
+        let turns = |p: &Pane| p.blocks.iter().filter(|b| matches!(b, Entry::Turn(_))).count();
+        assert_eq!(app.panes.iter().map(turns).collect::<Vec<_>>(), [1, 2, 1]);
+        app.end();
+        // Tab moves to the next channel; Ctrl-O shows them all again.
+        app.handle(key(KeyCode::Tab));
+        assert_eq!(app.solo_channel(), Some(Channel::Kimi));
+        app.handle(ctrl('o'));
+        assert_eq!(app.solo_channel(), None);
+        let s = screen(&mut app, 60, 10);
+        assert!(s.contains("元宝") && s.contains("秘塔") && s.contains("Kimi"), "{s}");
+        assert_eq!(app.pane_named("kimi"), Some(2));
+        assert_eq!(app.pane_named("秘塔"), Some(1));
     }
 
     #[test]

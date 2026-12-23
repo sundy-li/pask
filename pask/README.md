@@ -50,6 +50,7 @@ These commands work in both views:
 | `/exit`, Ctrl-D on an empty line | quit |
 | Ctrl-C while answering | stop the answers still coming |
 | `/help` | show the commands |
+| `/only [channel]`, `/all` | TUI only: show and ask only one channel (default: the focused column), or every channel again |
 
 A channel that cannot connect (not logged in, network error) still gets its column or its `error` event, and answers every question with the reason, such as ``not logged in to Kimi; run `pask login kimi` to log in (opens https://www.kimi.com/)``.
 
@@ -65,9 +66,13 @@ Each column title shows the channel's state and its timing for the latest questi
 
 | Key | Effect |
 |---|---|
-| Enter | send the question to every channel (while answering, wait or press Ctrl-C first) |
+| Enter | send the question to every channel shown (while answering, wait or press Ctrl-C first) |
+| Click a link | open it in the default browser, even when it wraps over several rows; links are underlined |
+| Drag | select text and copy it to the clipboard, with the answer's own line breaks (not the wrapping); dragging past the top or bottom scrolls |
+| Double-click an answer | copy the whole answer as markdown |
 | Mouse wheel | scroll the column under the pointer |
 | Click, Tab, Shift-Tab | focus a column |
+| Ctrl-O | single-column mode: only the focused channel, full width, and only it gets the next questions. Tab / Shift-Tab switch to the next channel; Ctrl-O again shows every channel |
 | ↑ ↓, PgUp PgDn | scroll the focused column; scrolling back to the end follows new text again |
 | Ctrl-C | stop the answers still coming; quit when nothing is answering |
 
@@ -85,7 +90,9 @@ The input box takes the usual readline (emacs-mode) keys:
 | Ctrl-H, Backspace / Ctrl-D, Delete | delete the char before / under the cursor |
 | Ctrl-T | swap the two chars around the cursor |
 
-On macOS the Alt keys need Option set to send Esc+ (iTerm2: Profiles → Keys; Terminal.app: "Use Option as Meta key"). While the TUI captures the mouse, select text with Option-drag (iTerm2, Terminal.app) or Shift-drag (most other terminals).
+On macOS the Alt keys need Option set to send Esc+ (iTerm2: Profiles → Keys; Terminal.app: "Use Option as Meta key"). pask copies with `pbcopy` on macOS, `wl-copy`, `xclip` or `xsel` on Linux, and otherwise with the OSC 52 escape. The terminal's own selection still works with Option-drag (iTerm2, Terminal.app) or Shift-drag (most other terminals), but it copies the screen as wrapped and across columns.
+
+In single-column mode the hidden channels keep their conversations; they just miss the questions asked meanwhile.
 
 ## Logging in
 
