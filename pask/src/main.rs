@@ -95,7 +95,7 @@ impl Channel {
 
 /// Ask several web AI search engines at once, in a multi-turn chat.
 #[derive(Parser)]
-#[command(version)]
+#[command(name = "pask", version)]
 struct Cli {
     /// First question, the same as `-q`; several words are joined with spaces. A single
     /// `login` or `logout` is the subcommand, so ask that with `-q`.

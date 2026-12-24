@@ -2,7 +2,7 @@
 
 pask asks several web AI search engines the same question at once and shows their answers side by side, as a multi-turn chat in the terminal. It talks to each site's own web API over plain HTTP; no browser runs while you chat.
 
-![pask in the TUI: 元宝, 秘塔, 智谱 and Kimi answering side by side](docs/screenshot.png)
+![pask in the TUI: 元宝, 秘塔, 智谱 and Kimi answering side by side](https://raw.githubusercontent.com/sundy-li/pskills/main/pask/docs/screenshot.png)
 
 | Channel | Site | Web search | Login |
 |---|---|---|---|
@@ -19,7 +19,8 @@ Without `-c` and without `channels` in the config file, pask asks `qq` and `meta
 ## Install
 
 ```bash
-cargo install --path .        # puts pask in ~/.cargo/bin
+cargo install pask-cli        # from crates.io; puts the `pask` command in ~/.cargo/bin
+cargo install --path .        # from a checkout
 ```
 
 Or build it with `cargo build --release` and run `./target/release/pask`.
@@ -361,3 +362,7 @@ Captured from a guest session (December 2026), following [Gemini-API](https://gi
 - `GET /search?udm=50&q=...` returns the page. Its `data-*` attributes hold `srtst`, `garc`, `xsrf-folif-token`, `elrc` and others.
 - Answers come from `GET /async/folif?...&async=_fmt:adl,_xsrf:<folif token>` as HTML fragments. Follow-ups add `mstk` from `data-mstk` in the previous answer.
 - Blockers: the search page needs JS (SearchGuard) and checks the TLS fingerprint. curl and Playwright-launched Chrome get redirected to `/sorry` (captcha) or a `SG_REL` soft block. [XD06/google-ai-mode](https://github.com/XD06/google-ai-mode) reports that a Chrome started normally and driven over CDP works, after visiting the home page first.
+
+## License
+
+Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
