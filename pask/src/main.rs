@@ -166,6 +166,7 @@ async fn main() -> Result<()> {
         None => serde_json::Value::Null,
     };
     let (cfg, cfg_path) = config::load(cli.config.as_deref())?;
+    let theme = tui::Theme::from_config(&cfg.theme, std::env::var("NO_COLOR").ok().as_deref())?;
     let kagi_login = config::load_session(Channel::Kagi)?.and_then(|s| s.cookie_value("kagi_session"));
     let kagi_session = config::kagi_session(
         std::env::var("PASK_KAGI_SESSION").ok(),
@@ -192,7 +193,7 @@ async fn main() -> Result<()> {
     }
     if tui {
         let live = cli.output != Some(Format::Text);
-        return tui::run(clients, first, live, cli.sources).await;
+        return tui::run(clients, first, live, cli.sources, theme).await;
     }
     let names: Vec<&str> = clients.channels().iter().map(|c| c.label()).collect();
     eprintln!("pask: asking {}. {HELP}", names.join(" + "));

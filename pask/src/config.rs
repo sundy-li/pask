@@ -20,6 +20,34 @@ pub struct Config {
     pub kagi: KagiConfig,
     pub metaso: MetasoConfig,
     pub browser: BrowserConfig,
+    pub theme: ThemeConfig,
+}
+
+/// TUI colors. A color is a name (`yellow`, `light-blue`, `dark-gray`, ...), a 256-color
+/// index (`"236"`) or `"#rrggbb"`.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ThemeConfig {
+    pub color: ColorMode,
+    /// Your question's text. Default: yellow.
+    pub question: Option<String>,
+    /// The band behind your question. Default: 256-color gray 236.
+    pub question_bg: Option<String>,
+    /// The focused column's border and tab, and the input box. Default: blue.
+    pub accent: Option<String>,
+}
+
+/// Whether the TUI uses colors.
+#[derive(Default, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum ColorMode {
+    /// Colors unless `NO_COLOR` is set (https://no-color.org).
+    #[default]
+    Auto,
+    /// Colors even with `NO_COLOR` set.
+    Always,
+    /// No colors; highlights use reverse video.
+    Never,
 }
 
 #[derive(Default, Deserialize)]

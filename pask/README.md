@@ -95,7 +95,7 @@ On macOS the Alt keys need Option set to send Esc+ (iTerm2: Profiles → Keys; T
 
 In single-column mode the hidden channels keep their conversations; they just miss the questions asked meanwhile.
 
-With `NO_COLOR` set (https://no-color.org) the TUI uses no colors; your questions and the focused column's name are shown in reverse video instead.
+Your questions sit on a gray band in yellow, and the focused column has a thick blue border with its name on a blue tab; `[theme]` in the config file changes these colors. With `NO_COLOR` set (https://no-color.org) the TUI uses no colors and shows both in reverse video, unless `[theme] color = "always"`.
 
 ## Logging in
 
@@ -141,6 +141,15 @@ cookie = "..."
 # The browser `pask login` opens. Default: the system default browser when it is
 # Chrome, Edge or Chromium, else the first of those installed. `--browser` overrides it.
 path = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
+
+[theme]
+# TUI colors: "auto" (default) uses none when NO_COLOR is set, "always" uses them anyway,
+# "never" uses none. Without colors, highlights are reverse video.
+color = "auto"
+# A color is a name (yellow, light-blue, dark-gray, ...), a 256-color index ("236") or "#rrggbb".
+question = "yellow"     # your question's text
+question_bg = "236"     # the band behind your question
+accent = "blue"         # the focused column's border and tab, and the input box
 ```
 
 Keep the file at mode 600 (`chmod 600 ~/.config/pask/config.toml`); pask warns when a file holding a cookie is readable by others. The Kagi session is the first of `$PASK_KAGI_SESSION`, the `pask login kagi` session, `[kagi] session`, and the older `~/.config/pask/kagi_session` file.

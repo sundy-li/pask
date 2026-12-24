@@ -23,7 +23,10 @@ use ratatui::{
 };
 use unicode_width::UnicodeWidthChar;
 
-use crate::{Answer, Channel, Clients};
+use crate::{
+    Answer, Channel, Clients,
+    config::{ColorMode, ThemeConfig},
+};
 
 /// Lines one wheel tick scrolls.
 const WHEEL_LINES: i32 = 3;
@@ -33,8 +36,49 @@ const INPUT_ROWS: usize = 8;
 
 const HELP: &str = "Enter send · Shift/Alt-Enter or Ctrl-J new line · click a link to open · drag or double-click to copy · Ctrl-O this column only · wheel PgUp PgDn scroll · Tab column · /new · Ctrl-C stop / quit";
 
-pub async fn run(mut clients: Clients, first: Option<String>, live: bool, sources: bool) -> Result<()> {
-    let app = RefCell::new(App::new(&clients.channels(), live, sources));
+/// The TUI's colors, from the `[theme]` config section.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Theme {
+    /// False draws no colors: highlights use reverse video, which NO_COLOR keeps.
+    pub color: bool,
+    pub question: Color,
+    pub question_bg: Color,
+    pub accent: Color,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self { color: true, question: Color::Yellow, question_bg: Color::Indexed(236), accent: Color::Blue }
+    }
+}
+
+impl Theme {
+    /// The theme for config `c`; `no_color` is the value of `$NO_COLOR`.
+    pub fn from_config(c: &ThemeConfig, no_color: Option<&str>) -> Result<Self> {
+        let d = Self::default();
+        let parse = |key: &str, v: &Option<String>, default: Color| -> Result<Color> {
+            match v {
+                None => Ok(default),
+                Some(v) => v.parse().map_err(|_| anyhow::anyhow!("[theme] {key}: unknown color {v:?}")),
+            }
+        };
+        Ok(Self {
+            color: match c.color {
+                ColorMode::Auto => no_color.is_none_or(str::is_empty),
+                ColorMode::Always => true,
+                ColorMode::Never => false,
+            },
+            question: parse("question", &c.question, d.question)?,
+            question_bg: parse("question_bg", &c.question_bg, d.question_bg)?,
+            accent: parse("accent", &c.accent, d.accent)?,
+        })
+    }
+}
+
+pub async fn run(mut clients: Clients, first: Option<String>, live: bool, sources: bool, theme: Theme) -> Result<()> {
+    // crossterm drops every color when NO_COLOR is set; the theme has the last word.
+    crossterm::style::Colored::set_ansi_color_disabled(!theme.color);
+    let app = RefCell::new(App::new(&clients.channels(), live, sources, theme));
     let mut term = ratatui::try_init()?;
     let _ = crossterm::execute!(stdout(), EnableBracketedPaste, EnableMouseCapture);
     // Terminals with the kitty keyboard protocol (Ghostty, kitty, WezTerm, iTerm2 with
@@ -207,9 +251,7 @@ struct Pane {
     area: Rect,
     /// Set by `draw`: what is on screen, for mouse events.
     view: View,
-    /// False under NO_COLOR, where the terminal gets no colors at all and highlights
-    /// use reverse video instead.
-    color: bool,
+    theme: Theme,
 }
 
 /// A pane's text as last drawn: unwrapped lines, and the screen rows they wrap into.
@@ -277,7 +319,7 @@ enum TurnState {
 }
 
 impl App {
-    fn new(channels: &[Channel], live: bool, sources: bool) -> Self {
+    fn new(channels: &[Channel], live: bool, sources: bool, theme: Theme) -> Self {
         let panes = channels
             .iter()
             .map(|&ch| Pane {
@@ -288,7 +330,7 @@ impl App {
                 height: 0,
                 area: Rect::default(),
                 view: View::default(),
-                color: colors_enabled(),
+                theme,
             })
             .collect();
         Self {
@@ -594,7 +636,8 @@ impl App {
             (false, Some(ch)) => format!(" ask {} only (Ctrl-O for all) ", ch.label()),
             (false, None) => " ask ".to_string(),
         };
-        let block = Block::bordered().title(title).border_style(Style::new().fg(Color::Cyan));
+        let accent = self.panes.first().map_or(Theme::default().accent, |p| p.theme.accent);
+        let block = Block::bordered().title(title).border_style(Style::new().fg(accent));
         let inner = block.inner(area);
         let (shown, (x, y)) = self.input.view(inner.width, inner.height);
         f.render_widget(Paragraph::new(shown.into_iter().map(Line::from).collect::<Vec<_>>()).block(block), area);
@@ -623,18 +666,16 @@ impl Pane {
             },
             _ => ("", Color::DarkGray),
         };
-        // Like a selected browser tab: the focused column has a thick cyan border and its
-        // name on a cyan tab; the others recede to a thin gray border and a gray name. This
-        // is the column Ctrl-O, the arrow keys and PgUp/PgDn act on.
+        // Like a selected browser tab: the focused column has a thick border in the accent
+        // color and its name on a tab of it (reverse video, so the text takes the
+        // terminal's background); the others recede to a thin gray border and a gray name.
+        // This is the column Ctrl-O, the arrow keys and PgUp/PgDn act on.
+        let accent = self.theme.accent;
         let (border, border_type, name) = if focused {
             (
-                Style::new().fg(Color::Cyan),
+                Style::new().fg(accent),
                 BorderType::Thick,
-                if self.color {
-                    Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
-                } else {
-                    Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
-                },
+                Style::new().fg(accent).add_modifier(Modifier::BOLD | Modifier::REVERSED),
             )
         } else {
             (Style::new().fg(Color::DarkGray), BorderType::Plain, Style::new().fg(Color::Gray))
@@ -740,7 +781,7 @@ impl Pane {
                 }
                 Entry::Turn(t) => t,
             };
-            let q = question_style(self.color);
+            let q = question_style(&self.theme);
             for (i, l) in t.question.lines().enumerate() {
                 out.push((format!("{} {l}", if i == 0 { "›" } else { " " }), q));
             }
@@ -772,22 +813,15 @@ impl Pane {
 }
 
 /// One line of answer markdown: headings in bold, the rest as written.
-/// The user's question: bold cyan on a dark gray band across the column, so it stands
-/// apart from the answer in the terminal's own colors below it. 256-color gray 237 reads
-/// on dark and light themes alike. Without colors the band is reverse video.
-fn question_style(color: bool) -> Style {
-    if color {
-        Style::new().fg(Color::LightCyan).bg(Color::Indexed(237)).add_modifier(Modifier::BOLD)
+/// The user's question: bold, in the theme's question color on a band across the column,
+/// so it stands apart from the answer in the terminal's own colors below it. Without
+/// colors the band is reverse video.
+fn question_style(t: &Theme) -> Style {
+    if t.color {
+        Style::new().fg(t.question).bg(t.question_bg).add_modifier(Modifier::BOLD)
     } else {
         Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
     }
-}
-
-/// Whether the terminal gets colors. crossterm drops every color when NO_COLOR is set
-/// (https://no-color.org), but keeps bold, underline and reverse video. Tests always draw
-/// in color, whatever their environment says.
-fn colors_enabled() -> bool {
-    cfg!(test) || !crossterm::style::Colored::ansi_color_disabled()
 }
 
 /// Whether `style` paints a band (its own background) behind the text.
@@ -1219,7 +1253,7 @@ mod tests {
 
     #[test]
     fn questions_sit_on_a_band_across_the_column() {
-        let mut app = App::new(&[Channel::Qq], true, false);
+        let mut app = App::new(&[Channel::Qq], true, false, Theme::default());
         app.begin("一个很长很长很长很长的问题");
         app.delta(Channel::Qq, "回答");
         let mut t = Terminal::new(TestBackend::new(20, 10)).unwrap();
@@ -1229,10 +1263,11 @@ mod tests {
         // second row is padded), but not the answer. The cell after a wide char keeps no
         // style of its own, so check lead cells and padding.
         for (x, y) in [(1, 1), (2, 1), (3, 1), (1, 2), (11, 2), (18, 2)] {
-            assert_eq!(buf[(x, y)].bg, Color::Indexed(237), "({x}, {y})");
+            assert_eq!(buf[(x, y)].bg, Color::Indexed(236), "({x}, {y})");
+            assert_eq!(buf[(x, y)].fg, Color::Yellow, "({x}, {y})");
         }
         for x in [1, 5, 18] {
-            assert_ne!(buf[(x, 3)].bg, Color::Indexed(237), "answer x={x}");
+            assert_ne!(buf[(x, 3)].bg, Color::Indexed(236), "answer x={x}");
         }
         assert_eq!(buf[(19, 1)].symbol(), "┃");
         assert_eq!(buf[(1, 3)].symbol(), "回");
@@ -1240,8 +1275,8 @@ mod tests {
 
     #[test]
     fn without_colors_questions_and_the_focused_name_use_reverse_video() {
-        let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false);
-        app.panes.iter_mut().for_each(|p| p.color = false);
+        let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false, Theme::default());
+        app.panes.iter_mut().for_each(|p| p.theme.color = false);
         app.begin("问题");
         app.delta(Channel::Qq, "回答");
         let mut t = Terminal::new(TestBackend::new(40, 10)).unwrap();
@@ -1255,21 +1290,20 @@ mod tests {
 
     #[test]
     fn focused_column_name_is_highlighted() {
-        let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false);
-        let bg_at = |app: &mut App, needle: &str| {
+        let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false, Theme::default());
+        // A tab: the accent color in reverse video.
+        let tab = |app: &mut App, needle: &str| {
             let mut t = Terminal::new(TestBackend::new(60, 8)).unwrap();
             t.draw(|f| app.draw(f)).unwrap();
             let buf = t.backend().buffer();
             let x = (0..60).find(|&x| buf[(x, 0)].symbol() == needle).unwrap();
-            buf[(x, 0)].bg
+            buf[(x, 0)].fg == Color::Blue && buf[(x, 0)].modifier.contains(Modifier::REVERSED)
         };
-        assert_eq!(bg_at(&mut app, "元"), Color::Cyan);
-        assert_ne!(bg_at(&mut app, "秘"), Color::Cyan);
+        assert!(tab(&mut app, "元") && !tab(&mut app, "秘"));
         let s = screen(&mut app, 60, 8);
         assert!(s.starts_with("┏ 元宝") && s.contains("┓┌ 秘塔"), "thick border on the focused column: {s}");
         app.handle(key(KeyCode::Tab));
-        assert_ne!(bg_at(&mut app, "元"), Color::Cyan);
-        assert_eq!(bg_at(&mut app, "秘"), Color::Cyan);
+        assert!(!tab(&mut app, "元") && tab(&mut app, "秘"));
     }
 
     fn ctrl(c: char) -> Event {
@@ -1277,8 +1311,23 @@ mod tests {
     }
 
     #[test]
+    fn theme_comes_from_the_config_and_no_color() {
+        let cfg = |s: &str| toml::from_str::<crate::config::ThemeConfig>(s).unwrap();
+        assert_eq!(Theme::from_config(&cfg(""), None).unwrap(), Theme::default());
+        assert!(!Theme::from_config(&cfg(""), Some("1")).unwrap().color);
+        assert!(Theme::from_config(&cfg(""), Some("")).unwrap().color, "an empty NO_COLOR does not count");
+        assert!(Theme::from_config(&cfg("color = \"always\""), Some("1")).unwrap().color);
+        assert!(!Theme::from_config(&cfg("color = \"never\""), None).unwrap().color);
+        let t = Theme::from_config(&cfg("question = \"light-green\"\nquestion_bg = \"#202830\"\naccent = \"33\""), None).unwrap();
+        assert_eq!((t.question, t.question_bg, t.accent), (Color::LightGreen, Color::Rgb(0x20, 0x28, 0x30), Color::Indexed(33)));
+        let e = Theme::from_config(&cfg("accent = \"blu\""), None).unwrap_err();
+        assert_eq!(e.to_string(), "[theme] accent: unknown color \"blu\"");
+        assert!(toml::from_str::<crate::config::ThemeConfig>("colour = \"never\"").is_err());
+    }
+
+    #[test]
     fn columns_stream_side_by_side() {
-        let mut app = App::new(&[Channel::Qq, Channel::Kagi], true, false);
+        let mut app = App::new(&[Channel::Qq, Channel::Kagi], true, false, Theme::default());
         app.begin("1+1");
         app.delta(Channel::Qq, "等于");
         app.delta(Channel::Kagi, "two");
@@ -1299,7 +1348,7 @@ mod tests {
     fn titles_show_first_text_and_total_time() {
         assert_eq!(secs(Duration::from_millis(3240)), "3.2s");
         assert_eq!(secs(Duration::from_secs(65)), "1m05s");
-        let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false);
+        let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false, Theme::default());
         app.begin("q");
         let s = screen(&mut app, 80, 8);
         assert!(s.contains("元宝 … ⌛0.") && !s.contains('⚡'), "{s}");
@@ -1327,7 +1376,7 @@ mod tests {
 
     #[test]
     fn text_mode_waits_for_the_answer() {
-        let mut app = App::new(&[Channel::Qq], false, false);
+        let mut app = App::new(&[Channel::Qq], false, false, Theme::default());
         app.begin("q");
         app.delta(Channel::Qq, "partial");
         assert!(!screen(&mut app, 40, 8).contains("partial"));
@@ -1337,7 +1386,7 @@ mod tests {
 
     #[test]
     fn stop_marks_unfinished_channels() {
-        let mut app = App::new(&[Channel::Qq, Channel::Kagi], true, false);
+        let mut app = App::new(&[Channel::Qq, Channel::Kagi], true, false, Theme::default());
         app.begin("q");
         app.answer(Channel::Qq, Ok(Answer { text: "a".into(), ..Default::default() }));
         assert_eq!(app.handle(ctrl('c')), Action::Stop);
@@ -1351,7 +1400,7 @@ mod tests {
 
     #[test]
     fn enter_submits_only_when_idle() {
-        let mut app = App::new(&[Channel::Qq], true, false);
+        let mut app = App::new(&[Channel::Qq], true, false, Theme::default());
         for c in "你好".chars() {
             app.handle(key(KeyCode::Char(c)));
         }
@@ -1365,7 +1414,7 @@ mod tests {
 
     #[test]
     fn scrolls_and_follows_the_end() {
-        let mut app = App::new(&[Channel::Qq], true, false);
+        let mut app = App::new(&[Channel::Qq], true, false, Theme::default());
         app.begin("q");
         app.delta(Channel::Qq, &(1..=30).map(|i| format!("line{i}\n")).collect::<String>());
         let s = screen(&mut app, 30, 12);
@@ -1387,7 +1436,7 @@ mod tests {
 
     #[test]
     fn wheel_scrolls_the_column_under_the_pointer() {
-        let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false);
+        let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false, Theme::default());
         app.begin("q");
         let long: String = (1..=40).map(|i| format!("line{i}\n")).collect();
         app.delta(Channel::Qq, &long);
@@ -1451,7 +1500,7 @@ mod tests {
 
     #[test]
     fn ctrl_d_quits_only_on_an_empty_line() {
-        let mut app = App::new(&[Channel::Qq], true, false);
+        let mut app = App::new(&[Channel::Qq], true, false, Theme::default());
         app.input.insert_str("ab");
         app.input.cursor = 0;
         assert_eq!(app.handle(ctrl('d')), Action::None);
@@ -1493,7 +1542,7 @@ mod tests {
 
     #[test]
     fn clicking_any_row_of_a_wrapped_link_opens_all_of_it() {
-        let mut app = App::new(&[Channel::Qq], true, false);
+        let mut app = App::new(&[Channel::Qq], true, false, Theme::default());
         app.begin("q");
         let url = "https://music.apple.com/cn/album/1756892005";
         app.delta(Channel::Qq, &format!("专辑页：{url}【turn1search6】"));
@@ -1519,7 +1568,7 @@ mod tests {
 
     #[test]
     fn dragging_copies_with_the_answers_own_line_breaks() {
-        let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false);
+        let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false, Theme::default());
         app.begin("q");
         app.delta(Channel::Metaso, "第一行很长很长很长很长很长很长很长\n第二行");
         screen(&mut app, 40, 14);
@@ -1539,7 +1588,7 @@ mod tests {
 
     #[test]
     fn double_click_copies_the_whole_answer() {
-        let mut app = App::new(&[Channel::Qq], true, false);
+        let mut app = App::new(&[Channel::Qq], true, false, Theme::default());
         app.begin("q");
         app.delta(Channel::Qq, "答案第一段\n\n答案第二段");
         app.answer(Channel::Qq, Ok(Answer { text: "答案第一段\n\n答案第二段".into(), ..Default::default() }));
@@ -1557,7 +1606,7 @@ mod tests {
 
     #[test]
     fn single_column_mode_shows_and_asks_one_channel() {
-        let mut app = App::new(&[Channel::Qq, Channel::Metaso, Channel::Kimi], true, false);
+        let mut app = App::new(&[Channel::Qq, Channel::Metaso, Channel::Kimi], true, false, Theme::default());
         app.begin("q1");
         app.end();
         app.handle(key(KeyCode::Tab));
@@ -1599,7 +1648,7 @@ mod tests {
 
     #[test]
     fn shift_alt_enter_and_ctrl_j_start_a_new_line() {
-        let mut app = App::new(&[Channel::Qq], true, false);
+        let mut app = App::new(&[Channel::Qq], true, false, Theme::default());
         let typed = |app: &mut App, s: &str| s.chars().for_each(|c| _ = app.handle(key(KeyCode::Char(c))));
         typed(&mut app, "第一行");
         for m in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
@@ -1688,7 +1737,7 @@ mod tests {
 
         const ANSWER: &str = "Rust 的所有权是一套在编译期管理内存的规则，核心只有三条：每个值在同一时刻只有一个所有者；所有者离开作用域时，值会被自动释放；所有权可以通过赋值、`let x = y`、函数传参或返回来转移。转移之后原变量不能再被使用，这避免了双重释放。想保留原值，就要显式克隆，比如 `String` 的 `clone()` 会复制堆上数据，而像 `i32` 这样实现 `Copy` 的类型只是按位复制，不涉及所有权转移。\n\n借用则允许你访问一个值而不取得它的所有权，用 `&T` 表示不可变借用，`&mut T` 表示可变借用。规则很严格但很直观：同一时刻，要么只能有任意多个不可变借用，要么只能有一个可变借用，二者不能共存；并且所有借用都不能比被借用的值活得更久。这套机制让 Rust 在没有垃圾回收器的前提下，依然能在编译期挡住悬垂指针和数据竞争。\n\n生命周期是借用规则的延伸，用来告诉编译器“这个引用从";
         let (w, h) = (140, 30);
-        let mut app = App::new(&[Channel::Qq, Channel::Kagi], true, false);
+        let mut app = App::new(&[Channel::Qq, Channel::Kagi], true, false, Theme::default());
         app.clock = Some(Instant::now());
         app.begin("用五段话介绍 Rust 的所有权和借用");
         let sink = Sink::default();
