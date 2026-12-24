@@ -14,7 +14,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use serde_json::{Value, json};
 
-use crate::{Answer, USER_AGENT};
+use crate::{Answer, Channel, USER_AGENT, config};
 
 const HOME_URL: &str = "https://metaso.cn/";
 const CHAT_URL: &str = "https://metaso.cn/api/search/chat";
@@ -25,7 +25,24 @@ pub struct Metaso {
     cookie: String,
     token: String,
     conv: Option<Conversation>,
+    /// The cookie came from `pask login metaso`.
+    logged_in: bool,
 }
+
+/// The stream's `429` / `4001` error: this visitor or account has used up its answers.
+#[derive(Debug)]
+struct LimitReached {
+    code: i64,
+    msg: String,
+}
+
+impl std::fmt::Display for LimitReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "秘塔 limit reached ({} {})", self.code, self.msg)
+    }
+}
+
+impl std::error::Error for LimitReached {}
 
 #[derive(Clone)]
 struct Conversation {
@@ -35,19 +52,11 @@ struct Conversation {
 }
 
 impl Metaso {
-    /// Loads the API token. `cookie` is sent with every request and must hold a `tid`.
-    pub async fn connect(cookie: String, state: Option<&Value>) -> Result<Self> {
+    /// Loads the API token. `cookie` is sent with every request and must hold a `tid`;
+    /// `logged_in` says it is a `pask login metaso` session.
+    pub async fn connect(cookie: String, logged_in: bool, state: Option<&Value>) -> Result<Self> {
         let http = reqwest::Client::builder().user_agent(USER_AGENT).build()?;
-        let html = http
-            .get(HOME_URL)
-            .header("cookie", &cookie)
-            .send()
-            .await
-            .context("GET metaso.cn")?
-            .error_for_status()?
-            .text()
-            .await?;
-        let token = meta_token(&html).ok_or_else(|| anyhow!("metaso.cn did not send a meta-token"))?;
+        let token = home_token(&http, &cookie).await?;
         let conv = match state {
             Some(s) => {
                 let field = |k: &str| s[k].as_str().filter(|v| !v.is_empty()).map(str::to_string);
@@ -58,7 +67,15 @@ impl Metaso {
             }
             None => None,
         };
-        Ok(Self { http, cookie, token, conv })
+        Ok(Self { http, cookie, token, conv, logged_in })
+    }
+
+    /// A `pask login metaso` session saved after this client connected, as the cookie to
+    /// send; `None` when there is none or it is the one in use.
+    fn newer_login(&self) -> Option<String> {
+        let login = config::load_session(Channel::Metaso).ok().flatten()?.cookie;
+        let cookie = cookie_with_tid(Some(&login), &config::metaso_tid().ok()?);
+        (cookie != self.cookie).then_some(cookie)
     }
 
     /// What [`Metaso::connect`] needs to continue this conversation in another run;
@@ -77,7 +94,40 @@ impl Metaso {
 
     /// Asks `query` in the current conversation. Text goes to `on_delta` as it arrives;
     /// the whole answer is returned at the end.
+    ///
+    /// When the limit is reached and `pask login metaso` has saved a login since this
+    /// client connected (in another terminal, say), it switches to that login and asks
+    /// again. The limit error comes before any answer text, so nothing shows twice.
     pub async fn ask(&mut self, query: &str, on_delta: &mut dyn FnMut(&str)) -> Result<Answer> {
+        match self.ask_once(query, on_delta).await {
+            Err(e) if e.is::<LimitReached>() => {
+                if let Some(cookie) = self.newer_login() {
+                    self.token = home_token(&self.http, &cookie).await?;
+                    self.cookie = cookie;
+                    self.logged_in = true;
+                    // The visitor's conversation belongs to the visitor.
+                    self.conv = None;
+                    return self.ask_once(query, on_delta).await.map_err(|e| self.explain(e));
+                }
+                Err(self.explain(e))
+            }
+            r => r,
+        }
+    }
+
+    /// Adds what to do about a reached limit.
+    fn explain(&self, e: anyhow::Error) -> anyhow::Error {
+        if !e.is::<LimitReached>() {
+            return e;
+        }
+        if self.logged_in {
+            anyhow!("{e} for the logged-in account; try again later, or run `pask login metaso` again if the login expired")
+        } else {
+            anyhow!("{e} for visitors; run `pask login metaso` for more answers")
+        }
+    }
+
+    async fn ask_once(&mut self, query: &str, on_delta: &mut dyn FnMut(&str)) -> Result<Answer> {
         let resp = self
             .http
             .post(CHAT_URL)
@@ -123,6 +173,20 @@ pub fn cookie_with_tid(configured: Option<&str>, tid: &str) -> String {
         (false, true) => configured.to_string(),
         (false, false) => format!("{configured}; tid={tid}"),
     }
+}
+
+/// The API token from the home page, fetched with `cookie`.
+async fn home_token(http: &reqwest::Client, cookie: &str) -> Result<String> {
+    let html = http
+        .get(HOME_URL)
+        .header("cookie", cookie)
+        .send()
+        .await
+        .context("GET metaso.cn")?
+        .error_for_status()?
+        .text()
+        .await?;
+    meta_token(&html).ok_or_else(|| anyhow!("metaso.cn did not send a meta-token"))
 }
 
 fn meta_token(html: &str) -> Option<String> {
@@ -204,10 +268,7 @@ impl Turn {
                 let code = v["code"].as_i64().unwrap_or_default();
                 let msg = v["msg"].as_str().unwrap_or("unknown error");
                 if code == 429 || code == 4001 {
-                    bail!(
-                        "秘塔 visitor limit reached ({code} {msg}); log in on metaso.cn and put the \
-                         browser's Cookie header in [metaso] cookie of the config file"
-                    );
+                    return Err(LimitReached { code, msg: msg.to_string() }.into());
                 }
                 bail!("秘塔 error {code}: {msg}");
             }
@@ -313,9 +374,29 @@ mod tests {
     fn rate_limit_is_an_error() {
         let mut t = Turn::new(None);
         let l = r#"data:{"msg":"Too Many Requests","code":429,"showToast":false,"type":"error"}"#;
-        assert!(t.feed(l, &mut |_| {}).unwrap_err().to_string().contains("visitor limit"));
+        let e = t.feed(l, &mut |_| {}).unwrap_err();
+        assert!(e.is::<LimitReached>());
+        assert_eq!(e.to_string(), "秘塔 limit reached (429 Too Many Requests)");
         let l = r#"data:{"msg":"搜索次数超出限制","code":4001,"type":"error"}"#;
-        assert!(Turn::new(None).feed(l, &mut |_| {}).unwrap_err().to_string().contains("[metaso] cookie"));
+        assert!(Turn::new(None).feed(l, &mut |_| {}).unwrap_err().is::<LimitReached>());
+        let l = r#"data:{"msg":"系统繁忙","code":500,"type":"error"}"#;
+        assert_eq!(Turn::new(None).feed(l, &mut |_| {}).unwrap_err().to_string(), "秘塔 error 500: 系统繁忙");
+    }
+
+    #[test]
+    fn limit_errors_say_what_to_do() {
+        let mut m = Metaso {
+            http: reqwest::Client::new(),
+            cookie: "tid=t".into(),
+            token: "k".into(),
+            conv: None,
+            logged_in: false,
+        };
+        let limit = || anyhow::Error::from(LimitReached { code: 429, msg: "Too Many Requests".into() });
+        assert!(m.explain(limit()).to_string().ends_with("for visitors; run `pask login metaso` for more answers"));
+        m.logged_in = true;
+        assert!(m.explain(limit()).to_string().contains("for the logged-in account; try again later"));
+        assert_eq!(m.explain(anyhow!("other")).to_string(), "other");
     }
 
     #[test]

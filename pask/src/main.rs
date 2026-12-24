@@ -259,7 +259,8 @@ async fn connect(
             let login = config::load_session(Channel::Metaso)?.map(|s| s.cookie);
             let configured = login.as_deref().or(cfg.metaso.cookie.as_deref());
             let cookie = metaso::cookie_with_tid(configured, &config::metaso_tid()?);
-            clients.metaso = Some(Metaso::connect(cookie, saved).await.context("connect 秘塔")?);
+            let m = Metaso::connect(cookie, login.is_some(), saved).await.context("connect 秘塔")?;
+            clients.metaso = Some(m);
         }
         Channel::Glm => {
             let device = config::visitor_id("chatglm_device_id", chatglm::new_device_id)?;
