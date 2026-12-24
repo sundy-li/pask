@@ -40,6 +40,9 @@ pub struct ThemeConfig {
     pub code: Option<String>,
     /// The band behind code. Default: 256-color gray 235.
     pub code_bg: Option<String>,
+    /// Syntax colors for code blocks: one of syntect's bundled themes, or "none".
+    /// Default: base16-ocean.dark.
+    pub code_theme: Option<String>,
 }
 
 /// Whether the TUI uses colors.

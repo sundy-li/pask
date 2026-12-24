@@ -6,6 +6,7 @@ mod login;
 mod markdown;
 mod metaso;
 mod output;
+mod syntax;
 mod tui;
 mod yuanbao;
 

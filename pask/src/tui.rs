@@ -27,6 +27,7 @@ use crate::{
     Answer, Channel, Clients,
     config::{ColorMode, ThemeConfig},
     markdown::{self, MdLine},
+    syntax,
 };
 
 /// Lines one wheel tick scrolls.
@@ -47,6 +48,8 @@ pub struct Theme {
     pub accent: Color,
     pub code: Color,
     pub code_bg: Color,
+    /// The syntect theme for code blocks, or `None` for no syntax colors.
+    pub code_theme: Option<&'static str>,
 }
 
 impl Default for Theme {
@@ -58,6 +61,7 @@ impl Default for Theme {
             accent: Color::Blue,
             code: Color::Indexed(252),
             code_bg: Color::Indexed(235),
+            code_theme: Some(syntax::DEFAULT_THEME),
         }
     }
 }
@@ -83,6 +87,16 @@ impl Theme {
             accent: parse("accent", &c.accent, d.accent)?,
             code: parse("code", &c.code, d.code)?,
             code_bg: parse("code_bg", &c.code_bg, d.code_bg)?,
+            code_theme: match c.code_theme.as_deref() {
+                None => d.code_theme,
+                Some("none") => None,
+                Some(name) => Some(syntax::theme(name).map(|t| t.0).ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "[theme] code_theme: unknown theme {name:?}; use \"none\" or one of: {}",
+                        syntax::theme_names().join(", ")
+                    )
+                })?),
+            },
         })
     }
 
@@ -107,6 +121,7 @@ impl Theme {
             fence: code.fg(Color::Indexed(245)).add_modifier(Modifier::ITALIC),
             quote: dim.add_modifier(Modifier::ITALIC),
             rule: dim,
+            code_theme: self.code_theme.and_then(syntax::theme).map(|t| t.1),
         }
     }
 }
@@ -1361,6 +1376,11 @@ mod tests {
         assert!(!Theme::from_config(&cfg("color = \"never\""), None).unwrap().color);
         let t = Theme::from_config(&cfg("question = \"light-green\"\nquestion_bg = \"#202830\"\naccent = \"33\""), None).unwrap();
         assert_eq!((t.question, t.question_bg, t.accent), (Color::LightGreen, Color::Rgb(0x20, 0x28, 0x30), Color::Indexed(33)));
+        assert_eq!(Theme::from_config(&cfg("code_theme = \"none\""), None).unwrap().code_theme, None);
+        let t = Theme::from_config(&cfg("code_theme = \"InspiredGitHub\""), None).unwrap();
+        assert_eq!(t.code_theme, Some("InspiredGitHub"));
+        let e = Theme::from_config(&cfg("code_theme = \"monokai\""), None).unwrap_err().to_string();
+        assert!(e.starts_with("[theme] code_theme: unknown theme \"monokai\"; use \"none\" or one of: ") && e.contains("Solarized (dark)"), "{e}");
         let e = Theme::from_config(&cfg("accent = \"blu\""), None).unwrap_err();
         assert_eq!(e.to_string(), "[theme] accent: unknown color \"blu\"");
         assert!(toml::from_str::<crate::config::ThemeConfig>("colour = \"never\"").is_err());

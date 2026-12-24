@@ -19,6 +19,8 @@ pub struct Styles {
     pub quote: Style,
     /// Rules and table borders.
     pub rule: Style,
+    /// Colors code blocks whose language is known; `None` draws them in `code` only.
+    pub code_theme: Option<&'static syntect::highlighting::Theme>,
 }
 
 /// One line as drawn: chars, a style for the whole line, styles for char ranges on top
@@ -45,28 +47,31 @@ impl MdLine {
 /// The lines of `text`. A rule spans `width` columns.
 pub fn render(text: &str, st: &Styles, width: usize) -> Vec<MdLine> {
     let mut out = vec![];
-    // The open code fence (``` or ~~~, maybe longer), if inside a code block.
-    let mut fence: Option<String> = None;
+    // The open code fence (``` or ~~~, maybe longer) and its language, if inside a code
+    // block, and the block's lines so far.
+    let mut fence: Option<(String, String)> = None;
+    let mut code: Vec<String> = vec![];
     for raw in text.lines() {
         let line = raw.replace('\t', "    ");
         let t = line.trim_start();
         let indent = &line[..line.len() - t.len()];
-        if let Some(f) = &fence {
+        if let Some((f, lang)) = &fence {
             if t.starts_with(f.as_str()) && t[f.len()..].trim().is_empty() {
+                code_block(lang, std::mem::take(&mut code), st, &mut out);
                 fence = None;
                 if !st.color {
                     out.push(MdLine::plain(&line, Style::new()));
                 }
             } else {
-                out.push(MdLine::plain(&line, st.code));
+                code.push(line);
             }
             continue;
         }
         if t.starts_with("```") || t.starts_with("~~~") {
             let mark: String = t.chars().take_while(|&c| c == t.as_bytes()[0] as char).collect();
             let lang = t[mark.len()..].trim();
-            fence = Some(mark);
             out.push(if st.color { MdLine::plain(lang, st.fence) } else { MdLine::plain(&line, Style::new()) });
+            fence = Some((mark, lang.to_string()));
             continue;
         }
         let hashes = t.bytes().take_while(|&c| c == b'#').count();
@@ -107,7 +112,23 @@ pub fn render(text: &str, st: &Styles, width: usize) -> Vec<MdLine> {
         inline(&chars(body), Style::new(), st, &mut b);
         out.push(b.finish(Style::new()));
     }
+    // A block still streaming in, or never closed.
+    if let Some((_, lang)) = &fence {
+        code_block(lang, code, st, &mut out);
+    }
     out
+}
+
+/// A code block's lines on the code band, colored by its language when that is known.
+fn code_block(lang: &str, lines: Vec<String>, st: &Styles, out: &mut Vec<MdLine>) {
+    let spans = st.code_theme.and_then(|t| crate::syntax::highlight(lang, &lines, t));
+    for (i, l) in lines.into_iter().enumerate() {
+        let mut line = MdLine::plain(&l, st.code);
+        if let Some(s) = &spans {
+            line.spans = s[i].clone();
+        }
+        out.push(line);
+    }
 }
 
 fn chars(s: &str) -> Vec<char> {
@@ -303,6 +324,7 @@ mod tests {
             fence: Style::new().fg(Color::Indexed(245)).bg(Color::Indexed(235)),
             quote: Style::new().add_modifier(Modifier::ITALIC),
             rule: Style::new().fg(Color::DarkGray),
+            code_theme: None,
         }
     }
 
@@ -396,6 +418,16 @@ mod tests {
         let l = render("````md\n```\nx\n````\nok", &styles(true), 10);
         assert_eq!(l.iter().map(MdLine::text).collect::<Vec<_>>(), ["md", "```", "x", "ok"]);
         assert!(render("```\nstreaming", &styles(true), 10)[1].style.bg.is_some());
+    }
+
+    #[test]
+    fn code_blocks_are_highlighted_by_language() {
+        let st = Styles { code_theme: crate::syntax::theme(crate::syntax::DEFAULT_THEME).map(|t| t.1), ..styles(true) };
+        let l = render("```rust\nfn main() {}\n```\n```\nplain\n```\n```py\nx = 1", &st, 10);
+        assert_eq!(l.iter().map(MdLine::text).collect::<Vec<_>>(), ["rust", "fn main() {}", "", "plain", "py", "x = 1"]);
+        assert!(!l[1].spans.is_empty() && l[1].style.bg == Some(Color::Indexed(235)), "colored, on the band");
+        assert!(l[3].spans.is_empty(), "no language, no colors");
+        assert!(!l[5].spans.is_empty(), "a block still streaming is colored too");
     }
 
     #[test]
