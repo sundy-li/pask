@@ -1,6 +1,7 @@
 mod chatglm;
 mod chatgpt;
 mod config;
+mod doubao;
 mod gemini;
 mod kagi;
 mod kimi;
@@ -25,6 +26,7 @@ use rustyline::{DefaultEditor, error::ReadlineError};
 
 use chatglm::Chatglm;
 use chatgpt::Chatgpt;
+use doubao::Doubao;
 use gemini::Gemini;
 use kagi::Kagi;
 use kimi::Kimi;
@@ -63,6 +65,8 @@ pub enum Channel {
     Gpt,
     /// Gemini (gemini.google.com), as a guest or with `pask login gemini`
     Gemini,
+    /// 豆包 (doubao.com), needs `pask login doubao`
+    Doubao,
 }
 
 impl Channel {
@@ -76,6 +80,7 @@ impl Channel {
             Channel::Kagi => "kagi",
             Channel::Gpt => "gpt",
             Channel::Gemini => "gemini",
+            Channel::Doubao => "doubao",
         }
     }
 
@@ -89,6 +94,7 @@ impl Channel {
             Channel::Kagi => "Kagi",
             Channel::Gpt => "ChatGPT",
             Channel::Gemini => "Gemini",
+            Channel::Doubao => "豆包",
         }
     }
 }
@@ -310,6 +316,12 @@ async fn connect(
             let login = config::load_session(Channel::Gemini)?;
             clients.gemini = Some(Gemini::connect(login, cfg.gemini.temporary, saved).await?);
         }
+        Channel::Doubao => {
+            let Some(session) = config::load_session(Channel::Doubao)? else {
+                anyhow::bail!("not logged in to 豆包; {}", login::hint(Channel::Doubao));
+            };
+            clients.doubao = Some(Doubao::connect(session, saved)?);
+        }
     }
     Ok(())
 }
@@ -324,6 +336,7 @@ pub struct Clients {
     pub kagi: Option<Kagi>,
     pub gpt: Option<Chatgpt>,
     pub gemini: Option<Gemini>,
+    pub doubao: Option<Doubao>,
     /// Channels that could not connect, and why.
     pub failed: Vec<(Channel, String)>,
 }
@@ -343,6 +356,7 @@ impl Clients {
                     Channel::Kagi => self.kagi.is_some(),
                     Channel::Gpt => self.gpt.is_some(),
                     Channel::Gemini => self.gemini.is_some(),
+                    Channel::Doubao => self.doubao.is_some(),
                 };
                 up || self.failed.iter().any(|(c, _)| *c == ch)
             })
@@ -358,6 +372,7 @@ impl Clients {
         self.kagi.iter_mut().for_each(Kagi::reset);
         self.gpt.iter_mut().for_each(Chatgpt::reset);
         self.gemini.iter_mut().for_each(Gemini::reset);
+        self.doubao.iter_mut().for_each(Doubao::reset);
     }
 
     /// Each channel's conversation state, for `--resume`.
@@ -383,6 +398,9 @@ impl Clients {
         }
         if let Some(c) = &self.gemini {
             m.insert("gemini".into(), c.state());
+        }
+        if let Some(c) = &self.doubao {
+            m.insert("doubao".into(), c.state());
         }
         m.into()
     }
@@ -422,6 +440,10 @@ impl Clients {
         }
         if let Some(c) = self.gemini.as_mut().filter(|_| asked(Channel::Gemini)) {
             let ch = Channel::Gemini;
+            tasks.push(Box::pin(async move { (ch, c.ask(q, &mut |d| on_delta(ch, d)).await) }));
+        }
+        if let Some(c) = self.doubao.as_mut().filter(|_| asked(Channel::Doubao)) {
+            let ch = Channel::Doubao;
             tasks.push(Box::pin(async move { (ch, c.ask(q, &mut |d| on_delta(ch, d)).await) }));
         }
         for (ch, why) in self.failed.iter().filter(|(ch, _)| asked(*ch)) {

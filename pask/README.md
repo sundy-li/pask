@@ -13,6 +13,7 @@ pask asks several web AI search engines the same question at once and shows thei
 | `kagi` | Kagi Quick Answer, follow-ups in Kagi Assistant | yes | `pask login kagi`, or a `kagi_session` cookie |
 | `gpt` | ChatGPT, https://chatgpt.com/ | when the model decides to | `pask login gpt` |
 | `gemini` | Gemini, https://gemini.google.com/ | when the model decides to | none (guests are blocked from some networks); `pask login gemini` |
+| `doubao` | 豆包, https://www.doubao.com/ | when the model decides to | `pask login doubao` |
 
 Without `-c` and without `channels` in the config file, pask asks `qq` and `metaso`.
 
@@ -248,6 +249,7 @@ printf '' | pask -c qq -o json --resume "$s" -q 我叫什么名字
 - **智谱清言** answers a guest a few times per device, then `chat/stream` replies `您已多次体验过对话, 请登录后继续使用`, and pask shows that with a hint to run `pask login glm`.
 - **Kagi**: each first question uses one search from the account's quota; follow-ups go through Kagi Assistant and count toward its interaction limit instead. Trial accounts get 100 searches in total, and they do not reset; the search stream reports what is left as `free_search_remaining`, and pask names it in the error once it reaches 0. Paid Starter plans reset monthly ([Kagi plan types](https://help.kagi.com/kagi/plans/plan-types.html)). To set the cookie by hand instead of `pask login kagi`: log in to kagi.com, open DevTools → Application → Cookies → `https://kagi.com`, and copy the value of `kagi_session`.
 - **Kimi**: every question adds a chat to your Kimi history.
+- **豆包** needs a login (`pask login doubao`); every conversation adds a chat to your 豆包 history. If the server returns a risk-control verification error (`710022002` / `710022004`), complete verification in the browser and retry.
 - **ChatGPT** needs a login: logged-out requests get `403 Unusual activity has been detected`. By default pask asks in temporary chats (`[gpt] temporary`), which do not show up in your history or touch ChatGPT's memory; with `temporary = false` every run adds chats to your history.
 - **Gemini** answers a guest only from some networks. From others, including many datacenter and proxy IPs, every question gets `Gemini 尚未在你所在的地区推出。（1060）` (error 1060), and the same IP can switch between working and not. A login may help. By default pask asks in temporary chats (`[gemini] temporary`), which do not show up in your Gemini history.
 
@@ -356,6 +358,24 @@ Captured from a guest session (December 2026), following [Gemini-API](https://gi
 4. Errors come as a part with no payload and `[code, null, message]` at `[5][2][0][1]`: 1037 usage limit, 1060 `Gemini 尚未在你所在的地区推出` (region or IP).
 5. Multi-turn: send `[cid, rid, rcid, null × 6, context]` as `[2]`. `[45]` = 1 makes it a temporary chat, kept out of the history.
 6. Logged in, the request carries the google.com cookies. When the page has no `SNlM0e`, `POST https://accounts.google.com/RotateCookies` with `[000,"-0000000000000000000"]` sets a new `__Secure-1PSIDTS`.
+
+### 豆包
+
+1. Logged in via `pask login doubao`, which saves the `doubao.com` cookies (including `sessionid`, `ttwid`, and `passport_csrf_token`).
+2. `POST https://www.doubao.com/samantha/chat/completion?aid=497858&device_platform=web&language=zh&pkg_type=release_version&real_aid=497858&region=CN&samantha_web=1&sys_region=CN&use-olympus-account=1&version_code=20800` (plus `msToken` only when a real `msToken` cookie or `x-ms-token` response header is present), with `Agw-Js-Conv: str`, `x-tt-passport-csrf-token`, and a JSON body carrying `messages[0].content = JSON.stringify({text})` (`content_type: 2001`), `completion_option`, `conversation_id` (`"0"` for a new conversation), and `local_conversation_id`.
+3. The SSE stream sends `event: message` lines whose `data` JSON has `event_type` and nested JSON `event_data`:
+   - `2002`: conversation metadata (`conversation_id`, `bot_id`).
+   - `2001`: message chunk (`message.content_type` `2001` / `2003` / `10000` / `2008` carry answer deltas in `content.text`; `2002` carries suggested follow-ups in `content.suggest`).
+   - `2003`: end of stream.
+   - `2005`: stream error.
+   - `event: gateway-error` or a JSON error body with code `710012000` / `710012001` means the login expired; `710022002` / `710022004` means risk-control verification is required.
+4. Multi-turn: send the returned `conversation_id` (and `bot_id`, if present) with `completion_option.need_create_conversation = false`.
+
+### DeepSeek (not implemented)
+
+- `GET https://chat.deepseek.com/` with a desktop browser `User-Agent` is intercepted by CloudFront / AWS WAF with HTTP `202` and `x-amzn-waf-action: challenge` (JS challenge).
+- Every `POST https://chat.deepseek.com/api/v0/chat/completion` call strictly requires first requesting `POST /api/v0/chat/create_pow_challenge` and solving a per-request `DeepSeekHashV1` Keccak-256 WASM proof-of-work challenge (~144,000 iterations) sent in `X-Ds-Pow-Response`, along with client risk-control headers (`X-Hif-Leim`).
+- Because pask talks to sites over plain HTTP without bypassing WAF challenges, solving PoW challenges, or forging anti-abuse headers, DeepSeek's web interface is not implemented.
 
 ### Google AI Mode (not implemented)
 
