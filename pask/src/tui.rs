@@ -26,6 +26,7 @@ use unicode_width::UnicodeWidthChar;
 use crate::{
     Answer, Channel, Clients,
     config::{ColorMode, ThemeConfig},
+    markdown::{self, MdLine},
 };
 
 /// Lines one wheel tick scrolls.
@@ -44,11 +45,20 @@ pub struct Theme {
     pub question: Color,
     pub question_bg: Color,
     pub accent: Color,
+    pub code: Color,
+    pub code_bg: Color,
 }
 
 impl Default for Theme {
     fn default() -> Self {
-        Self { color: true, question: Color::Yellow, question_bg: Color::Indexed(236), accent: Color::Blue }
+        Self {
+            color: true,
+            question: Color::Yellow,
+            question_bg: Color::Indexed(236),
+            accent: Color::Blue,
+            code: Color::Indexed(252),
+            code_bg: Color::Indexed(235),
+        }
     }
 }
 
@@ -71,7 +81,33 @@ impl Theme {
             question: parse("question", &c.question, d.question)?,
             question_bg: parse("question_bg", &c.question_bg, d.question_bg)?,
             accent: parse("accent", &c.accent, d.accent)?,
+            code: parse("code", &c.code, d.code)?,
+            code_bg: parse("code_bg", &c.code_bg, d.code_bg)?,
         })
+    }
+
+    /// How answer markdown is drawn. Code gets a fixed text color on its band, so it
+    /// reads on dark and light terminals alike.
+    fn markdown(&self) -> markdown::Styles {
+        let dim = Style::new().fg(Color::DarkGray);
+        if !self.color {
+            return markdown::Styles {
+                color: false,
+                heading: Style::new().add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
+                quote: Style::new().add_modifier(Modifier::ITALIC),
+                ..Default::default()
+            };
+        }
+        let code = Style::new().fg(self.code).bg(self.code_bg);
+        markdown::Styles {
+            color: true,
+            heading: Style::new().fg(self.accent).add_modifier(Modifier::BOLD),
+            bullet: Style::new().fg(self.accent),
+            code,
+            fence: code.fg(Color::Indexed(245)).add_modifier(Modifier::ITALIC),
+            quote: dim.add_modifier(Modifier::ITALIC),
+            rule: dim,
+        }
     }
 }
 
@@ -265,10 +301,12 @@ struct View {
 struct ViewLine {
     chars: Vec<char>,
     style: Style,
+    /// Styles for char ranges, on top of `style` (bold, inline code, ...).
+    spans: Vec<(usize, usize, Style)>,
     /// The block (turn) the line belongs to.
     block: Option<usize>,
-    /// Char ranges of the URLs in the line.
-    links: Vec<(usize, usize)>,
+    /// Char ranges that link somewhere, and where: bare URLs and `[text](url)` links.
+    links: Vec<(usize, usize, String)>,
 }
 
 /// One screen row: chars `start..end` of line `line`.
@@ -694,10 +732,15 @@ impl Pane {
         let inner = block.inner(area);
         let width = usize::from(inner.width.max(1));
         let mut view = View { inner, ..Default::default() };
-        for (i, (text, style, block)) in self.lines(live, sources).into_iter().enumerate() {
-            let chars: Vec<char> = text.chars().collect();
+        for (i, (md, block)) in self.lines(live, sources, width).into_iter().enumerate() {
+            let MdLine { chars, style, spans, mut links } = md;
             view.rows.extend(wrap_ranges(&chars, width).into_iter().map(|(start, end)| Row { line: i, start, end }));
-            view.lines.push(ViewLine { links: find_links(&chars), chars, style, block });
+            for (s, e) in find_links(&chars) {
+                if !links.iter().any(|&(a, b, _)| a < e && s < b) {
+                    links.push((s, e, chars[s..e].iter().collect()));
+                }
+            }
+            view.lines.push(ViewLine { chars, style, spans, block, links });
         }
         let total = u16::try_from(view.rows.len()).unwrap_or(u16::MAX);
         self.height = inner.height;
@@ -751,8 +794,7 @@ impl Pane {
     /// The URL covering char `ch` of line `line`, if any.
     fn link_at(&self, line: usize, ch: usize) -> Option<String> {
         let l = self.view.lines.get(line)?;
-        let &(s, e) = l.links.iter().find(|&&(s, e)| s <= ch && ch < e)?;
-        Some(l.chars[s..e].iter().collect())
+        l.links.iter().find(|&&(s, e, _)| s <= ch && ch < e).map(|(_, _, url)| url.clone())
     }
 
     /// The text between two points, both included, with the answer's own line breaks.
@@ -767,52 +809,53 @@ impl Pane {
         out.join("\n")
     }
 
-    /// The pane's text as unwrapped lines with their style and the block they belong to.
-    fn lines(&self, live: bool, sources: bool) -> Vec<(String, Style, Option<usize>)> {
+    /// The pane's text as unwrapped lines, each with the block it belongs to. Answers are
+    /// markdown; `width` is for rules.
+    fn lines(&self, live: bool, sources: bool, width: usize) -> Vec<(MdLine, Option<usize>)> {
         let dim = Style::new().fg(Color::DarkGray);
+        let md = self.theme.markdown();
         let mut all = vec![];
         for (bi, b) in self.blocks.iter().enumerate() {
-            let mut out: Vec<(String, Style)> = vec![];
+            let mut out: Vec<MdLine> = vec![];
             let t = match b {
                 Entry::Note(n) => {
-                    all.push((n.clone(), dim, None));
-                    all.push((String::new(), Style::new(), None));
+                    all.push((MdLine::plain(n, dim), None));
+                    all.push((MdLine::default(), None));
                     continue;
                 }
                 Entry::Turn(t) => t,
             };
             let q = question_style(&self.theme);
             for (i, l) in t.question.lines().enumerate() {
-                out.push((format!("{} {l}", if i == 0 { "›" } else { " " }), q));
+                out.push(MdLine::plain(format!("{} {l}", if i == 0 { "›" } else { " " }), q));
             }
             let done = !matches!(t.state, TurnState::Answering);
             if (live || done) && !t.text.trim().is_empty() {
-                out.extend(t.text.trim_start_matches('\n').lines().map(markdown_line));
+                out.extend(markdown::render(t.text.trim_start_matches('\n'), &md, width));
             } else if !done {
-                out.push(("…".into(), dim));
+                out.push(MdLine::plain("…", dim));
             }
             match &t.state {
                 TurnState::Answering => {}
                 TurnState::Done { related, sources: src } => {
                     if sources && let Some(s) = src {
-                        out.push((String::new(), Style::new()));
-                        out.extend(s.lines().map(|l| (l.to_string(), dim)));
+                        out.push(MdLine::default());
+                        out.extend(s.lines().map(|l| MdLine::plain(l, dim)));
                     }
                     if !related.is_empty() {
-                        out.push((format!("相关问题: {}", related.join(" · ")), dim));
+                        out.push(MdLine::plain(format!("相关问题: {}", related.join(" · ")), dim));
                     }
                 }
-                TurnState::Failed(e) => out.push((format!("error: {e}"), Style::new().fg(Color::Red))),
-                TurnState::Stopped => out.push(("(stopped)".into(), dim)),
+                TurnState::Failed(e) => out.push(MdLine::plain(format!("error: {e}"), Style::new().fg(Color::Red))),
+                TurnState::Stopped => out.push(MdLine::plain("(stopped)", dim)),
             }
-            out.push((String::new(), Style::new()));
-            all.extend(out.into_iter().map(|(t, s)| (t, s, Some(bi))));
+            out.push(MdLine::default());
+            all.extend(out.into_iter().map(|l| (l, Some(bi))));
         }
         all
     }
 }
 
-/// One line of answer markdown: headings in bold, the rest as written.
 /// The user's question: bold, in the theme's question color on a band across the column,
 /// so it stands apart from the answer in the terminal's own colors below it. Without
 /// colors the band is reverse video.
@@ -827,12 +870,6 @@ fn question_style(t: &Theme) -> Style {
 /// Whether `style` paints a band (its own background) behind the text.
 fn is_band(style: Style) -> bool {
     style.bg.is_some() || style.add_modifier.contains(Modifier::REVERSED)
-}
-
-fn markdown_line(l: &str) -> (String, Style) {
-    let l = l.replace('\t', "    ");
-    let style = if l.trim_start().starts_with('#') { Style::new().bold() } else { Style::new() };
-    (l, style)
 }
 
 /// Splits `s` into lines of at most `width` columns. Breaks anywhere in CJK text, and at
@@ -934,7 +971,8 @@ fn render_row(l: &ViewLine, r: &Row, sel: Option<((usize, usize), (usize, usize)
         })
     });
     let mut cuts = vec![r.start, r.end];
-    for &(s, e) in l.links.iter().chain(sel.iter()) {
+    let ranges = l.links.iter().map(|&(s, e, _)| (s, e)).chain(l.spans.iter().map(|&(s, e, _)| (s, e)));
+    for (s, e) in ranges.chain(sel) {
         cuts.extend([s, e].into_iter().filter(|&x| r.start < x && x < r.end));
     }
     cuts.sort_unstable();
@@ -945,7 +983,10 @@ fn render_row(l: &ViewLine, r: &Row, sel: Option<((usize, usize), (usize, usize)
         .map(|w| {
             let (a, b) = (w[0], w[1]);
             let mut style = l.style;
-            if l.links.iter().any(|&(s, e)| s <= a && b <= e) {
+            for &(_, _, st) in l.spans.iter().filter(|&&(s, e, _)| s <= a && b <= e) {
+                style = style.patch(st);
+            }
+            if l.links.iter().any(|&(s, e, _)| s <= a && b <= e) {
                 style = style.patch(link);
             }
             if sel.is_some_and(|(s, e)| s <= a && b <= e) {
@@ -1541,6 +1582,31 @@ mod tests {
     }
 
     #[test]
+    fn answers_draw_as_markdown() {
+        let mut app = App::new(&[Channel::Qq], true, false, Theme::default());
+        app.begin("q");
+        app.delta(Channel::Qq, "## 快排\n用 **分治**，见 [文档](https://doc.rust-lang.org/std/)。\n```rust\nfn f() {}\n```");
+        let mut t = Terminal::new(TestBackend::new(30, 12)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let s = screen(&mut app, 30, 12);
+        for want in ["┃快排", "┃用 分治，见 文档。", "┃rust", "┃fn f() {}"] {
+            assert!(s.contains(want), "{want}: {s}");
+        }
+        assert!(!s.contains("**") && !s.contains("```") && !s.contains("##"), "{s}");
+        let buf = t.backend().buffer();
+        assert_eq!(buf[(1, 2)].fg, Color::Blue, "heading");
+        assert!(buf[(4, 3)].modifier.contains(Modifier::BOLD), "bold");
+        // The code band reaches the right border.
+        assert_eq!(buf[(1, 5)].bg, Color::Indexed(235));
+        assert_eq!(buf[(28, 5)].bg, Color::Indexed(235));
+        // The link text opens the link's URL.
+        let (x, y) = cell_of(&app, 0, "文档");
+        app.handle(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
+        let got = app.handle(mouse(MouseEventKind::Up(MouseButton::Left), x, y));
+        assert_eq!(got, Action::Open("https://doc.rust-lang.org/std/".into()));
+    }
+
+    #[test]
     fn clicking_any_row_of_a_wrapped_link_opens_all_of_it() {
         let mut app = App::new(&[Channel::Qq], true, false, Theme::default());
         app.begin("q");
@@ -1550,7 +1616,7 @@ mod tests {
         // The link wraps; click the first cell of the last row it covers.
         let p = &app.panes[0];
         let (link_line, (ls, le)) =
-            p.view.lines.iter().enumerate().find_map(|(i, l)| l.links.first().map(|&r| (i, r))).unwrap();
+            p.view.lines.iter().enumerate().find_map(|(i, l)| l.links.first().map(|&(s, e, _)| (i, (s, e)))).unwrap();
         let rows: Vec<usize> = (0..p.view.rows.len())
             .filter(|&k| p.view.rows[k].line == link_line && p.view.rows[k].start < le && ls < p.view.rows[k].end)
             .collect();

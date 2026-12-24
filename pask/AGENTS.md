@@ -8,6 +8,7 @@ Rust CLI that asks several web AI search engines in parallel, as a multi-turn ch
 - `src/config.rs`: the TOML config file (default channels, cookies, TUI theme) and where secrets come from. Keys are documented in the README "Config file" section; change both together.
 - `src/output.rs`: the `--output` formats (`text`, `stream`, `json`, `stream-json`). The JSON event protocol is documented in the README; change both together.
 - `src/tui.rs`: the TUI (default when stdout is a terminal), ratatui columns per channel plus an input box. Wraps text itself (`wrap`); ratatui's wrapper can overflow a column by one cell on mixed CJK/ASCII text, which breaks the border under diff redraws. `streamed_columns_match_on_a_real_terminal` replays the output through `vt100` to catch that.
+- `src/markdown.rs`: answer markdown as styled lines for the TUI (line by line, no parser crate); unknown or unclosed markup stays as written.
 - `src/yuanbao.rs`: 元宝搜索 (so.qq.com). Pure HTTP; ported `verify` sign.
 - `src/metaso.rs`: 秘塔 AI 搜索 (metaso.cn). Pure HTTP; token from the home page, `tid` visitor cookie.
 - `src/chatglm.rs`: 智谱清言 (chatglm.cn), as a guest or with a `pask login glm` session. Pure HTTP; ported `X-Sign`, guest token from `guest/access`, logged-in tokens refreshed through `user/refresh`.

@@ -3,6 +3,7 @@ mod config;
 mod kagi;
 mod kimi;
 mod login;
+mod markdown;
 mod metaso;
 mod output;
 mod tui;

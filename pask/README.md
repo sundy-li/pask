@@ -95,7 +95,7 @@ On macOS the Alt keys need Option set to send Esc+ (iTerm2: Profiles → Keys; T
 
 In single-column mode the hidden channels keep their conversations; they just miss the questions asked meanwhile.
 
-Your questions sit on a gray band in yellow, and the focused column has a thick blue border with its name on a blue tab; `[theme]` in the config file changes these colors. With `NO_COLOR` set (https://no-color.org) the TUI uses no colors and shows both in reverse video, unless `[theme] color = "always"`.
+Answers are drawn as markdown: headings, **bold**, *italic*, ~~strikethrough~~, `inline code`, fenced code blocks on a band with their language on the first row, lists, quotes, rules and tables; a `[text](url)` link shows its text and opens its URL. Copying a selection copies the text as shown; a double-click copies the answer's markdown. Your questions sit on a gray band in yellow, and the focused column has a thick blue border with its name on a blue tab; `[theme]` in the config file changes these colors. With `NO_COLOR` set (https://no-color.org) the TUI uses no colors and shows both in reverse video, unless `[theme] color = "always"`.
 
 ## Logging in
 
@@ -149,7 +149,9 @@ color = "auto"
 # A color is a name (yellow, light-blue, dark-gray, ...), a 256-color index ("236") or "#rrggbb".
 question = "yellow"     # your question's text
 question_bg = "236"     # the band behind your question
-accent = "blue"         # the focused column's border and tab, and the input box
+accent = "blue"         # the focused column's border and tab, the input box, headings, bullets
+code = "252"            # code text, inline and in code blocks
+code_bg = "235"         # the band behind code
 ```
 
 Keep the file at mode 600 (`chmod 600 ~/.config/pask/config.toml`); pask warns when a file holding a cookie is readable by others. The Kagi session is the first of `$PASK_KAGI_SESSION`, the `pask login kagi` session, `[kagi] session`, and the older `~/.config/pask/kagi_session` file.

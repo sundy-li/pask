@@ -33,8 +33,13 @@ pub struct ThemeConfig {
     pub question: Option<String>,
     /// The band behind your question. Default: 256-color gray 236.
     pub question_bg: Option<String>,
-    /// The focused column's border and tab, and the input box. Default: blue.
+    /// The focused column's border and tab, the input box, headings and list bullets.
+    /// Default: blue.
     pub accent: Option<String>,
+    /// Code text, inline and in code blocks. Default: 256-color gray 252.
+    pub code: Option<String>,
+    /// The band behind code. Default: 256-color gray 235.
+    pub code_bg: Option<String>,
 }
 
 /// Whether the TUI uses colors.
