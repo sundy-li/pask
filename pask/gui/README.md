@@ -53,3 +53,22 @@ cargo test --workspace
 cd pask/gui
 PASK_GUI_MOCK=1 nsh test
 ```
+
+## Platform status
+
+- **Linux**: built and run on the cloud host (GTK 4).
+- **Windows**: `nsh package --target windows` cross-compiles on Linux with cargo-xwin and
+  produces `pask.exe` (PE32+ GUI x86-64) plus `pask.zip`. It has not been run on Windows.
+  The exe has no version resource when packaged off Windows, and the Inno Setup installer
+  (`pask.iss`) is only compiled where Inno Setup 6 is installed.
+- **macOS**: `nsh package --target macos` on Linux does **not** produce a macOS app. The
+  `.app` it writes holds a Linux placeholder executable (and packaging stops at the missing
+  `lipo`/`codesign` tools), and cross-compiling the crate for `aarch64-apple-darwin` fails
+  because there is no Apple SDK or Darwin compiler on Linux. Build it on a Mac with Rust,
+  the Xcode Command Line Tools and `nsh` installed:
+
+  ```bash
+  cd pask/gui
+  nsh package --target macos --sign -
+  # result: pask/gui/.nsh/out/pask.app  (use --arch universal for Apple silicon + Intel)
+  ```

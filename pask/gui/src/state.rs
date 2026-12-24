@@ -186,3 +186,168 @@ mod tests {
         assert_eq!(cycle_focus(&vis, Channel::Qq, false), Channel::Glm);
     }
 }
+
+const FOLLOW_UP_OPEN: &str = "<follow_up_prompt>";
+const FOLLOW_UP_CLOSE: &str = "</follow_up_prompt>";
+
+/// Splits 元宝's inline follow-up suggestions out of an answer.
+///
+/// 元宝 sometimes writes a suggested next question into the answer text as
+/// "<follow_up_prompt>…</follow_up_prompt>". The shared channel code passes that
+/// text through unchanged, so the TUI and CLI show the tags as written. The GUI
+/// removes the tags and returns the suggestions, which are listed with the
+/// related questions instead. While an answer streams, an opening tag whose
+/// closing tag has not arrived yet hides the rest of the text until it does.
+pub fn split_follow_up_prompts(text: &str) -> (String, Vec<String>) {
+    // Tolerate the HTML-escaped spelling as well.
+    let text = text
+        .replace("&lt;follow_up_prompt&gt;", FOLLOW_UP_OPEN)
+        .replace("&lt;/follow_up_prompt&gt;", FOLLOW_UP_CLOSE);
+    // A closing tag broken by a line wrap shows as "</" then "follow_up_prompt>".
+    let text = text
+        .replace("</\nfollow_up_prompt>", FOLLOW_UP_CLOSE)
+        .replace("</\r\nfollow_up_prompt>", FOLLOW_UP_CLOSE);
+    if !text.contains("follow_up_prompt") && !text.contains("</") {
+        return (text, Vec::new());
+    }
+    let mut body = String::with_capacity(text.len());
+    let mut prompts = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(start) = rest.find(FOLLOW_UP_OPEN) {
+        body.push_str(&rest[..start]);
+        let after_open = &rest[start + FOLLOW_UP_OPEN.len()..];
+        match after_open.find(FOLLOW_UP_CLOSE) {
+            Some(end) => {
+                let prompt = after_open[..end].trim();
+                if !prompt.is_empty() {
+                    prompts.push(prompt.to_string());
+                }
+                rest = &after_open[end + FOLLOW_UP_CLOSE.len()..];
+            }
+            None => rest = "",
+        }
+    }
+    body.push_str(rest);
+    let body = body.replace(FOLLOW_UP_CLOSE, "");
+    // A closing tag broken by a line wrap shows as "</" then "follow_up_prompt>".
+    let body = body
+        .replace("</\nfollow_up_prompt>", "")
+        .replace("</\r\nfollow_up_prompt>", "");
+    let body = body
+        .lines()
+        .filter(|l| {
+            let t = l.trim();
+            !matches!(
+                t,
+                "follow_up_prompt>"
+                    | "/follow_up_prompt>"
+                    | "<follow_up_prompt"
+                    | "</follow_up_prompt"
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    (body.trim_end().to_string(), prompts)
+}
+
+/// The related questions shown under an answer: the channel's own list, then
+/// any follow-up prompts that were written into the answer text.
+pub fn merge_related(related: &[String], prompts: Vec<String>) -> Vec<String> {
+    let mut out = related.to_vec();
+    for p in prompts {
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// A question as inline Markdown for the question band. Line breaks are kept,
+/// and block markers at the start of a line ("#", "-", ">", "1.") are escaped so
+/// a question never turns into a heading or a list, while inline code, bold and
+/// italic render as they do in the answers.
+pub fn question_markdown(question: &str) -> String {
+    question
+        .lines()
+        .map(|line| {
+            let trimmed = line.trim_start();
+            let indent = &line[..line.len() - trimmed.len()];
+            let ordered = trimmed.find(['.', ')']).filter(|&i| {
+                i > 0
+                    && trimmed[..i].chars().all(|c| c.is_ascii_digit())
+                    && trimmed[i + 1..].starts_with(' ')
+            });
+            if let Some(i) = ordered {
+                return format!("{indent}{}\\{}", &trimmed[..i], &trimmed[i..]);
+            }
+            let block = ["#", ">", "- ", "* ", "+ ", "---"]
+                .iter()
+                .any(|m| trimmed.starts_with(m));
+            if block {
+                format!("{indent}\\{trimmed}")
+            } else {
+                line.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("  \n")
+}
+
+#[cfg(test)]
+mod follow_up_tests {
+    use super::*;
+
+    #[test]
+    fn strips_follow_up_prompt_tags_and_keeps_the_suggestion() {
+        let text =
+            "回答正文。\n\n<follow_up_prompt>需要我顺带把三者的关系串起来吗？</follow_up_prompt>\n";
+        let (body, prompts) = split_follow_up_prompts(text);
+        assert_eq!(body, "回答正文。");
+        assert_eq!(prompts, vec!["需要我顺带把三者的关系串起来吗？"]);
+    }
+
+    #[test]
+    fn strips_wrapped_and_escaped_tags() {
+        let (body, prompts) =
+            split_follow_up_prompts("正文\n<follow_up_prompt>问题？</\nfollow_up_prompt>");
+        assert_eq!(body, "正文");
+        assert_eq!(prompts, vec!["问题？"]);
+        let (body, prompts) = split_follow_up_prompts(
+            "正文\n&lt;follow_up_prompt&gt;问题？&lt;/follow_up_prompt&gt;",
+        );
+        assert_eq!(body, "正文");
+        assert_eq!(prompts, vec!["问题？"]);
+        let (body, _) = split_follow_up_prompts("正文\n</\nfollow_up_prompt>");
+        assert_eq!(body, "正文");
+    }
+
+    #[test]
+    fn hides_an_unclosed_prompt_while_streaming() {
+        let (body, prompts) = split_follow_up_prompts("正文\n<follow_up_prompt>需要我");
+        assert_eq!(body, "正文");
+        assert!(prompts.is_empty());
+        let (body, prompts) = split_follow_up_prompts("普通 **回答**");
+        assert_eq!(body, "普通 **回答**");
+        assert!(prompts.is_empty());
+    }
+
+    #[test]
+    fn merges_prompts_into_related_without_duplicates() {
+        let related = vec!["a".to_string()];
+        assert_eq!(
+            merge_related(&related, vec!["b".into(), "a".into()]),
+            vec!["a", "b"]
+        );
+    }
+
+    #[test]
+    fn question_markdown_keeps_inline_markup_and_escapes_blocks() {
+        assert_eq!(
+            question_markdown("用 Rust 写一个 `quickselect` 算法"),
+            "用 Rust 写一个 `quickselect` 算法"
+        );
+        assert_eq!(question_markdown("# 标题?"), "\\# 标题?");
+        assert_eq!(question_markdown("1. 第一"), "1\\. 第一");
+        assert_eq!(question_markdown("a\nb"), "a  \nb");
+    }
+}

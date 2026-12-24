@@ -328,7 +328,7 @@ fn mock_answer_for(ch: Channel, question: &str, turn_no: usize) -> String {
     };
     match ch {
         Channel::Qq => format!(
-            "{prefix}### 元宝 · 回答\n\n针对 **「{question}」**，核心思路如下：\n\n```rust\nfn quickselect(nums: &mut [i32], k: usize) -> i32 {{\n    nums.select_nth_unstable(k);\n    nums[k]\n}}\n```\n\n- **时间复杂度**：平均 `O(n)`，最坏 `O(n^2)`\n- **原位操作**：不需要额外分配数组\n- 参考文档：[Rust std slice](https://doc.rust-lang.org/std/primitive.slice.html)\n"
+            "{prefix}### 元宝 · 回答\n\n针对 **「{question}」**，核心思路如下：\n\n```rust\nfn quickselect(nums: &mut [i32], k: usize) -> i32 {{\n    nums.select_nth_unstable(k);\n    nums[k]\n}}\n```\n\n- **时间复杂度**：平均 `O(n)`，最坏 `O(n^2)`\n- **原位操作**：不需要额外分配数组\n- 参考文档：[Rust std slice](https://doc.rust-lang.org/std/primitive.slice.html)\n\n<follow_up_prompt>quickselect 和堆排序相比有什么优缺点？</\nfollow_up_prompt>\n"
         ),
         Channel::Metaso => format!(
             "{prefix}### 秘塔 · 搜索综合\n\n关于 **{question}** 的对比摘要：\n\n| 方案 | 平均复杂度 | 空间 |\n| --- | --- | --- |\n| QuickSelect | O(n) | O(1) |\n| 堆排序 | O(n log k) | O(k) |\n\n1. 先划分基准值（pivot）\n2. 只递归包含目标索引 `k` 的那一侧\n"

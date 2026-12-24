@@ -20,7 +20,7 @@ use pask_cli::{Channel, LoginState, config};
 use backend::{BackendCmd, BackendEvent, BackendHandle, spawn_backend};
 use state::{
     ChannelColumn, ColumnStatus, ThemeMode, TurnEntry, cycle_focus, login_state_label,
-    toggle_channel,
+    merge_related, question_markdown, split_follow_up_prompts, toggle_channel,
 };
 
 #[native_module("pask/native")]
@@ -296,7 +296,7 @@ pub fn App() -> impl IntoElement {
                                 Ok(ans) => {
                                     col.status = ColumnStatus::Done;
                                     if let Some(turn) = col.turns.last_mut() {
-                                        if turn.markdown.is_empty() {
+                                        if !ans.text.trim().is_empty() {
                                             turn.markdown = ans.text;
                                         }
                                         turn.sources = ans.sources;
@@ -1097,7 +1097,7 @@ fn channel_column_view(
                                     .cursor_pointer()
                                     .on_press(move || {
                                         if let Some(md) = col_state().latest_markdown() {
-                                            let text = md.to_string();
+                                            let text = split_follow_up_prompts(md).0;
                                             spawn(async move { let _ = set_clipboard_text(&text).await; });
                                             copied_channel.set(Some(ch));
                                             set_timeout(Duration::from_millis(1500), move || {
@@ -1202,7 +1202,14 @@ fn channel_column_view(
                                             .rounded(px(6.0))
                                             .bg(move || theme().muted)
                                             .child(
-                                                text(move || turn_sig.get().question)
+                                                // Inline Markdown, so `code` and **bold** in the
+                                                // question render instead of showing their markers.
+                                                text_view()
+                                                    .markdown(move || {
+                                                        Some(SharedString::from(question_markdown(
+                                                            &turn_sig.get().question,
+                                                        )))
+                                                    })
                                                     .text_size(px(13.0))
                                                     .font_weight(FontWeight::BOLD)
                                                     .text_color(move || theme().foreground),
@@ -1210,11 +1217,17 @@ fn channel_column_view(
                                     )
                                     // Markdown answer body
                                     .child(when(
-                                        move || !turn_sig.get().markdown.is_empty(),
+                                        move || {
+                                            !split_follow_up_prompts(&turn_sig.get().markdown)
+                                                .0
+                                                .is_empty()
+                                        },
                                         move || {
                                             text_view()
                                                 .markdown(move || {
-                                                    Some(SharedString::from(turn_sig.get().markdown))
+                                                    let (body, _) =
+                                                        split_follow_up_prompts(&turn_sig.get().markdown);
+                                                    Some(SharedString::from(body))
                                                 })
                                                 .options(move || MarkdownOptions {
                                                     streaming: is_streaming(),
@@ -1268,7 +1281,11 @@ fn channel_column_view(
                                     ))
                                     // Related follow-ups
                                     .child(when(
-                                        move || !turn_sig.get().related.is_empty(),
+                                        move || {
+                                            let t = turn_sig.get();
+                                            !merge_related(&t.related, split_follow_up_prompts(&t.markdown).1)
+                                                .is_empty()
+                                        },
                                         move || {
                                             view()
                                                 .pt(px(4.0))
@@ -1276,10 +1293,15 @@ fn channel_column_view(
                                                 .border_color(move || theme().border)
                                                 .child(
                                                     text(move || {
-                                                        format!(
-                                                            "Related: {}",
-                                                            turn_sig.get().related.join(" · ")
-                                                        )
+                                                            let t = turn_sig.get();
+                                                            format!(
+                                                                "相关问题: {}",
+                                                                merge_related(
+                                                                    &t.related,
+                                                                    split_follow_up_prompts(&t.markdown).1
+                                                                )
+                                                                .join(" · ")
+                                                            )
                                                     })
                                                     .text_size(px(11.5))
                                                     .text_color(move || theme().muted_foreground),
