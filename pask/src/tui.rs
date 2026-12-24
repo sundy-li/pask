@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use anyhow::Result;
 use crossterm::event::{
     DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture, Event, EventStream, KeyCode,
-    KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+    KeyEvent, KeyEventKind, KeyModifiers, KeyboardEnhancementFlags, MouseButton, MouseEvent, MouseEventKind,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
 };
 use futures_util::StreamExt;
 use ratatui::{
@@ -27,13 +28,27 @@ use crate::{Answer, Channel, Clients};
 /// Lines one wheel tick scrolls.
 const WHEEL_LINES: i32 = 3;
 
-const HELP: &str = "Enter send · click a link to open · drag or double-click to copy · Ctrl-O this column only · wheel PgUp PgDn scroll · Tab column · /new · Ctrl-C stop / quit";
+/// The input box grows with its text up to this many rows, then scrolls.
+const INPUT_ROWS: usize = 8;
+
+const HELP: &str = "Enter send · Shift/Alt-Enter or Ctrl-J new line · click a link to open · drag or double-click to copy · Ctrl-O this column only · wheel PgUp PgDn scroll · Tab column · /new · Ctrl-C stop / quit";
 
 pub async fn run(mut clients: Clients, first: Option<String>, live: bool, sources: bool) -> Result<()> {
     let app = RefCell::new(App::new(&clients.channels(), live, sources));
     let mut term = ratatui::try_init()?;
     let _ = crossterm::execute!(stdout(), EnableBracketedPaste, EnableMouseCapture);
+    // Terminals with the kitty keyboard protocol (Ghostty, kitty, WezTerm, iTerm2 with
+    // CSI u on) then report Shift-Enter apart from Enter. Elsewhere Alt-Enter and Ctrl-J
+    // still insert a new line.
+    let enhanced = crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false);
+    if enhanced {
+        let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
+        let _ = crossterm::execute!(stdout(), PushKeyboardEnhancementFlags(flags));
+    }
     let r = event_loop(&mut term, &mut clients, first, &app).await;
+    if enhanced {
+        let _ = crossterm::execute!(stdout(), PopKeyboardEnhancementFlags);
+    }
     let _ = crossterm::execute!(stdout(), DisableBracketedPaste, DisableMouseCapture);
     ratatui::restore();
     r
@@ -382,8 +397,7 @@ impl App {
         match ev {
             Event::Key(k) if k.kind != KeyEventKind::Release => self.key(k),
             Event::Paste(s) => {
-                // Newlines would end the question early; keep it on one line.
-                self.input.insert_str(&s.replace(['\r', '\n'], " "));
+                self.input.insert_str(&s.replace("\r\n", "\n").replace('\r', "\n"));
                 Action::None
             }
             Event::Mouse(m) => self.mouse(m),
@@ -487,6 +501,11 @@ impl App {
         match k.code {
             KeyCode::Char('c') if ctrl => return if self.busy { Action::Stop } else { Action::Quit },
             KeyCode::Char('d') if ctrl && self.input.text.is_empty() => return Action::Quit,
+            // A new line in the question. Plain Enter sends it.
+            KeyCode::Enter if k.modifiers.intersects(KeyModifiers::SHIFT | KeyModifiers::ALT | KeyModifiers::CONTROL) => {
+                self.input.insert_str("\n");
+            }
+            KeyCode::Char('j') if ctrl => self.input.insert_str("\n"),
             KeyCode::Enter => {
                 let q = self.input.text.trim().to_string();
                 if !q.is_empty() && self.busy {
@@ -509,8 +528,11 @@ impl App {
                     self.set_solo(Some(self.focus));
                 }
             }
-            KeyCode::Up => self.scroll(-1),
-            KeyCode::Down => self.scroll(1),
+            // In a question of several lines ↑ ↓ move between them; past its first or
+            // last line they scroll the column.
+            KeyCode::Up if !self.input.line_up() => self.scroll(-1),
+            KeyCode::Down if !self.input.line_down() => self.scroll(1),
+            KeyCode::Up | KeyCode::Down => {}
             KeyCode::PageUp => self.scroll_page(-1),
             KeyCode::PageDown => self.scroll_page(1),
             _ => self.input.key(k),
@@ -536,8 +558,11 @@ impl App {
     }
 
     fn draw(&mut self, f: &mut Frame) {
+        let rows = self.input.rows(f.area().width.saturating_sub(2)).len().min(INPUT_ROWS);
+        let input_height = u16::try_from(rows).unwrap_or(1) + 2;
         let [top, input, status] =
-            Layout::vertical([Constraint::Fill(1), Constraint::Length(3), Constraint::Length(1)]).areas(f.area());
+            Layout::vertical([Constraint::Fill(1), Constraint::Length(input_height), Constraint::Length(1)])
+                .areas(f.area());
         let now = self.clock.unwrap_or_else(Instant::now);
         let shown: Vec<usize> = match self.solo {
             Some(i) => vec![i],
@@ -567,9 +592,9 @@ impl App {
         };
         let block = Block::bordered().title(title).border_style(Style::new().fg(Color::Cyan));
         let inner = block.inner(area);
-        let (shown, x) = self.input.view(inner.width);
-        f.render_widget(Paragraph::new(shown).block(block), area);
-        f.set_cursor_position(Position::new(inner.x + x, inner.y));
+        let (shown, (x, y)) = self.input.view(inner.width, inner.height);
+        f.render_widget(Paragraph::new(shown.into_iter().map(Line::from).collect::<Vec<_>>()).block(block), area);
+        f.set_cursor_position(Position::new(inner.x + x, inner.y + y));
     }
 }
 
@@ -707,7 +732,10 @@ impl Pane {
                 }
                 Entry::Turn(t) => t,
             };
-            out.push((format!("› {}", t.question), Style::new().fg(Color::Cyan).bold()));
+            let q = Style::new().fg(Color::Cyan).bold();
+            for (i, l) in t.question.lines().enumerate() {
+                out.push((format!("{} {l}", if i == 0 { "›" } else { " " }), q));
+            }
             let done = !matches!(t.state, TurnState::Answering);
             if (live || done) && !t.text.trim().is_empty() {
                 out.extend(t.text.trim_start_matches('\n').lines().map(markdown_line));
@@ -908,7 +936,8 @@ fn open_url(url: &str) -> Result<()> {
     Ok(())
 }
 
-/// A one-line text field with readline (emacs-mode) keys. `cursor` counts chars.
+/// A text field with readline (emacs-mode) keys; the text may span several lines.
+/// `cursor` counts chars.
 #[derive(Default)]
 struct Input {
     text: String,
@@ -988,13 +1017,17 @@ impl Input {
         let alnum_word: fn(char) -> bool = char::is_alphanumeric;
         let len = self.len();
         match k.code {
-            KeyCode::Char('a') if ctrl => self.cursor = 0,
-            KeyCode::Char('e') if ctrl => self.cursor = len,
+            KeyCode::Char('a') if ctrl => self.cursor = self.line_start(),
+            KeyCode::Char('e') if ctrl => self.cursor = self.line_end(),
             KeyCode::Char('b') if ctrl => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Char('f') if ctrl => self.cursor = (self.cursor + 1).min(len),
             KeyCode::Char('w') if ctrl => self.kill(self.word_back(blank_word), self.cursor),
-            KeyCode::Char('u') if ctrl => self.kill(0, self.cursor),
-            KeyCode::Char('k') if ctrl => self.kill(self.cursor, len),
+            KeyCode::Char('u') if ctrl => self.kill(self.line_start(), self.cursor),
+            // At the end of a line Ctrl-K joins the next one, as in emacs.
+            KeyCode::Char('k') if ctrl => {
+                let end = self.line_end();
+                self.kill(self.cursor, if end == self.cursor { (end + 1).min(len) } else { end });
+            }
             KeyCode::Char('y') if ctrl => {
                 let s = self.killed.clone();
                 self.insert_str(&s);
@@ -1024,8 +1057,8 @@ impl Input {
             }
             KeyCode::Left => self.cursor = self.cursor.saturating_sub(1),
             KeyCode::Right => self.cursor = (self.cursor + 1).min(len),
-            KeyCode::Home => self.cursor = 0,
-            KeyCode::End => self.cursor = len,
+            KeyCode::Home => self.cursor = self.line_start(),
+            KeyCode::End => self.cursor = self.line_end(),
             _ => {}
         }
     }
@@ -1036,27 +1069,79 @@ impl Input {
         }
     }
 
-    /// The part of the text that fits in `width` columns with the cursor visible,
-    /// and the cursor's column within it.
-    fn view(&self, width: u16) -> (String, u16) {
-        let width = usize::from(width.max(1));
-        let w = |c: char| c.width().unwrap_or(0);
-        let before: usize = self.text.chars().take(self.cursor).map(w).sum();
-        // Keep one column free for the cursor at the end.
-        let skip = before.saturating_sub(width - 1);
-        let (mut shown, mut skipped, mut used) = (String::new(), 0, 0);
-        for c in self.text.chars() {
-            if skipped < skip {
-                skipped += w(c);
+    /// Start of the line the cursor is on.
+    fn line_start(&self) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        (0..self.cursor).rev().find(|&i| chars[i] == '\n').map_or(0, |i| i + 1)
+    }
+
+    /// End of the line the cursor is on, before its newline.
+    fn line_end(&self) -> usize {
+        let chars: Vec<char> = self.text.chars().collect();
+        (self.cursor..chars.len()).find(|&i| chars[i] == '\n').unwrap_or(chars.len())
+    }
+
+    /// Moves to the same column of the line above; false on the first line.
+    fn line_up(&mut self) -> bool {
+        let start = self.line_start();
+        if start == 0 {
+            return false;
+        }
+        let col = self.cursor - start;
+        self.cursor = start - 1;
+        let prev = self.line_start();
+        self.cursor = (prev + col).min(start - 1);
+        true
+    }
+
+    /// Moves to the same column of the line below; false on the last line.
+    fn line_down(&mut self) -> bool {
+        let end = self.line_end();
+        if end == self.len() {
+            return false;
+        }
+        let col = self.cursor - self.line_start();
+        self.cursor = end + 1;
+        self.cursor = (end + 1 + col).min(self.line_end());
+        true
+    }
+
+    /// The text as screen rows of at most `width - 1` columns, which keeps a column free
+    /// for the cursor: char ranges `start..end`, cut at newlines and anywhere in a line.
+    fn rows(&self, width: u16) -> Vec<(usize, usize)> {
+        let width = usize::from(width.max(2)) - 1;
+        let (mut rows, mut start, mut used) = (vec![], 0, 0);
+        for (i, c) in self.text.chars().enumerate() {
+            if c == '\n' {
+                rows.push((start, i));
+                (start, used) = (i + 1, 0);
                 continue;
             }
-            if used + w(c) > width {
-                break;
+            let w = c.width().unwrap_or(0);
+            if used + w > width && i > start {
+                rows.push((start, i));
+                (start, used) = (i, 0);
             }
-            used += w(c);
-            shown.push(c);
+            used += w;
         }
-        (shown, u16::try_from(before.saturating_sub(skipped)).unwrap_or(0))
+        rows.push((start, self.len()));
+        rows
+    }
+
+    /// The rows that fit in `width` x `height` with the cursor's row in view, and the
+    /// cursor's (column, row) within them.
+    fn view(&self, width: u16, height: u16) -> (Vec<String>, (u16, u16)) {
+        let rows = self.rows(width);
+        let chars: Vec<char> = self.text.chars().collect();
+        // The cursor is on the last row that starts at or before it; at a row's end it
+        // stays there unless the next row starts on the same spot (a cut inside a line).
+        let at = rows.iter().rposition(|&(s, _)| s <= self.cursor).unwrap_or(0);
+        let x: usize = chars[rows[at].0..self.cursor].iter().map(|c| c.width().unwrap_or(0)).sum();
+        let height = usize::from(height.max(1));
+        let top = (at + 1).saturating_sub(height);
+        let shown = rows[top..].iter().take(height).map(|&(s, e)| chars[s..e].iter().collect()).collect();
+        let cursor = (u16::try_from(x).unwrap_or(0), u16::try_from(at - top).unwrap_or(0));
+        (shown, cursor)
     }
 }
 
@@ -1427,10 +1512,68 @@ mod tests {
         i.key(KeyEvent::new(KeyCode::Left, KeyModifiers::NONE));
         i.key(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
         assert_eq!(i.text, "ab宝");
-        assert_eq!(i.view(20), ("ab宝".into(), 2));
-        // A narrow field scrolls so the cursor stays visible.
+        assert_eq!(i.view(20, 1), (vec!["ab宝".to_string()], (2, 0)));
+        // A narrow field wraps, and shows the cursor's row when there is room for one.
         i.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
-        assert_eq!(i.view(3), ("宝".into(), 2));
+        assert_eq!(i.view(3, 2), (vec!["ab".to_string(), "宝".to_string()], (2, 1)));
+        assert_eq!(i.view(3, 1), (vec!["宝".to_string()], (2, 0)));
+    }
+
+    #[test]
+    fn shift_alt_enter_and_ctrl_j_start_a_new_line() {
+        let mut app = App::new(&[Channel::Qq], true, false);
+        let typed = |app: &mut App, s: &str| s.chars().for_each(|c| _ = app.handle(key(KeyCode::Char(c))));
+        typed(&mut app, "第一行");
+        for m in [KeyModifiers::SHIFT, KeyModifiers::ALT] {
+            assert_eq!(app.handle(Event::Key(KeyEvent::new(KeyCode::Enter, m))), Action::None);
+        }
+        app.handle(ctrl('j'));
+        typed(&mut app, "第二行");
+        assert_eq!(app.input.text, "第一行\n\n\n第二行");
+        // The box grows with the text.
+        let s = screen(&mut app, 30, 14);
+        assert!(s.contains("│第一行") && s.contains("│第二行"), "{s}");
+        // ↑ moves into the line above, keeping the column; Ctrl-A/E work on that line.
+        for _ in 0..3 {
+            app.handle(key(KeyCode::Up));
+        }
+        app.handle(ctrl('e'));
+        app.handle(key(KeyCode::Char('!')));
+        // On the first line ↑ scrolls instead and leaves the cursor alone.
+        app.handle(key(KeyCode::Up));
+        app.handle(key(KeyCode::Char('?')));
+        assert_eq!(app.input.text, "第一行!?\n\n\n第二行");
+        // Pasted text keeps its line breaks.
+        app.handle(ctrl('e'));
+        app.handle(Event::Paste("\r\nA\rB".into()));
+        assert_eq!(app.input.text, "第一行!?\nA\nB\n\n\n第二行");
+        assert_eq!(app.handle(key(KeyCode::Enter)), Action::Submit("第一行!?\nA\nB\n\n\n第二行".into()));
+        // The question shows on several lines.
+        app.begin("第一行\n第二行");
+        let s = screen(&mut app, 30, 14);
+        assert!(s.contains("┃› 第一行") && s.contains("┃  第二行"), "{s}");
+    }
+
+    #[test]
+    fn input_moves_between_lines_and_kills_within_one() {
+        let mut i = Input::default();
+        i.insert_str("abcd\nxy\n123456");
+        let k = |i: &mut Input, code, m| i.key(KeyEvent::new(code, m));
+        assert!(i.line_up());
+        assert_eq!(i.cursor, 7, "column 6 clamps to the end of `xy`");
+        assert!(i.line_up());
+        assert_eq!(i.cursor, 2);
+        assert!(!i.line_up());
+        assert!(i.line_down() && i.line_down());
+        assert_eq!(i.cursor, 10);
+        assert!(!i.line_down());
+        k(&mut i, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(i.text, "abcd\nxy\n12");
+        i.cursor = 7;
+        k(&mut i, KeyCode::Char('k'), KeyModifiers::CONTROL);
+        assert_eq!(i.text, "abcd\nxy12", "Ctrl-K at a line end joins the next line");
+        k(&mut i, KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert_eq!(i.text, "abcd\n12", "Ctrl-U stops at the line start");
     }
     #[test]
     fn wrap_fits_width() {

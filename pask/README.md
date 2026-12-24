@@ -67,25 +67,26 @@ Each column title shows the channel's state and its timing for the latest questi
 | Key | Effect |
 |---|---|
 | Enter | send the question to every channel shown (while answering, wait or press Ctrl-C first) |
+| Shift-Enter, Alt-Enter, Ctrl-J | new line in the question; the input box grows up to 8 rows. Shift-Enter needs a terminal with the kitty keyboard protocol (Ghostty, kitty, WezTerm, iTerm2 with "Report keys using CSI u"); Ctrl-J works in every terminal. Pasted text keeps its line breaks |
 | Click a link | open it in the default browser, even when it wraps over several rows; links are underlined |
 | Drag | select text and copy it to the clipboard, with the answer's own line breaks (not the wrapping); dragging past the top or bottom scrolls |
 | Double-click an answer | copy the whole answer as markdown |
 | Mouse wheel | scroll the column under the pointer |
 | Click, Tab, Shift-Tab | focus a column |
 | Ctrl-O | single-column mode: only the focused channel, full width, and only it gets the next questions. Tab / Shift-Tab switch to the next channel; Ctrl-O again shows every channel |
-| ↑ ↓, PgUp PgDn | scroll the focused column; scrolling back to the end follows new text again |
+| ↑ ↓, PgUp PgDn | scroll the focused column; scrolling back to the end follows new text again. In a question of several lines ↑ ↓ first move between its lines |
 | Ctrl-C | stop the answers still coming; quit when nothing is answering |
 
 The input box takes the usual readline (emacs-mode) keys:
 
 | Key | Effect |
 |---|---|
-| Ctrl-A / Ctrl-E, Home / End | cursor to the start / end |
+| Ctrl-A / Ctrl-E, Home / End | cursor to the start / end of the line |
 | Ctrl-B / Ctrl-F, ← → | cursor one char back / forward |
 | Alt-B / Alt-F, Alt-← → or Ctrl-← → | cursor one word back / forward |
 | Ctrl-W | cut the word before the cursor (up to whitespace, like bash) |
 | Alt-Backspace / Alt-D | cut the word before / after the cursor (stops at punctuation too) |
-| Ctrl-U / Ctrl-K | cut from the cursor to the start / end |
+| Ctrl-U / Ctrl-K | cut from the cursor to the start / end of the line; Ctrl-K at a line end joins the next line |
 | Ctrl-Y | paste the last cut text |
 | Ctrl-H, Backspace / Ctrl-D, Delete | delete the char before / under the cursor |
 | Ctrl-T | swap the two chars around the cursor |
