@@ -656,7 +656,7 @@ impl Pane {
         self.max_scroll = total.saturating_sub(inner.height);
         let top = self.top();
         let shown = view.rows.iter().skip(top).take(usize::from(inner.height));
-        let lines: Vec<Line> = shown.map(|r| render_row(&view.lines[r.line], r, sel)).collect();
+        let lines: Vec<Line> = shown.map(|r| render_row(&view.lines[r.line], r, sel, width)).collect();
         f.render_widget(Paragraph::new(lines), inner);
         f.render_widget(block, area);
         self.view = view;
@@ -732,7 +732,7 @@ impl Pane {
                 }
                 Entry::Turn(t) => t,
             };
-            let q = Style::new().fg(Color::Cyan).bold();
+            let q = QUESTION;
             for (i, l) in t.question.lines().enumerate() {
                 out.push((format!("{} {l}", if i == 0 { "›" } else { " " }), q));
             }
@@ -764,6 +764,11 @@ impl Pane {
 }
 
 /// One line of answer markdown: headings in bold, the rest as written.
+/// The user's question: bold cyan on a dark gray band across the column, so it stands
+/// apart from the answer in the terminal's own colors below it. 256-color gray 237 reads
+/// on dark and light themes alike.
+const QUESTION: Style = Style::new().fg(Color::LightCyan).bg(Color::Indexed(237)).add_modifier(Modifier::BOLD);
+
 fn markdown_line(l: &str) -> (String, Style) {
     let l = l.replace('\t', "    ");
     let style = if l.trim_start().starts_with('#') { Style::new().bold() } else { Style::new() };
@@ -858,7 +863,9 @@ fn find_links(chars: &[char]) -> Vec<(usize, usize)> {
 }
 
 /// One screen row, with links underlined and the selection reversed.
-fn render_row(l: &ViewLine, r: &Row, sel: Option<((usize, usize), (usize, usize))>) -> Line<'static> {
+/// A line with a background (the question) is padded to `width`, so the band spans the
+/// column.
+fn render_row(l: &ViewLine, r: &Row, sel: Option<((usize, usize), (usize, usize))>, width: usize) -> Line<'static> {
     let sel = sel.and_then(|(a, b)| {
         (a.0 <= r.line && r.line <= b.0).then(|| {
             let from = if r.line == a.0 { a.1 } else { 0 };
@@ -873,7 +880,7 @@ fn render_row(l: &ViewLine, r: &Row, sel: Option<((usize, usize), (usize, usize)
     cuts.sort_unstable();
     cuts.dedup();
     let link = Style::new().fg(Color::LightBlue).add_modifier(Modifier::UNDERLINED);
-    let spans: Vec<Span> = cuts
+    let mut spans: Vec<Span> = cuts
         .windows(2)
         .map(|w| {
             let (a, b) = (w[0], w[1]);
@@ -887,6 +894,10 @@ fn render_row(l: &ViewLine, r: &Row, sel: Option<((usize, usize), (usize, usize)
             Span::styled(l.chars[a..b].iter().collect::<String>(), style)
         })
         .collect();
+    if l.style.bg.is_some() {
+        let used: usize = l.chars[r.start..r.end].iter().map(|c| c.width().unwrap_or(0)).sum();
+        spans.push(Span::styled(" ".repeat(width.saturating_sub(used)), l.style));
+    }
     Line::from(spans)
 }
 
@@ -1173,6 +1184,27 @@ mod tests {
 
     fn key(code: KeyCode) -> Event {
         Event::Key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn questions_sit_on_a_band_across_the_column() {
+        let mut app = App::new(&[Channel::Qq], true, false);
+        app.begin("一个很长很长很长很长的问题");
+        app.delta(Channel::Qq, "回答");
+        let mut t = Terminal::new(TestBackend::new(20, 10)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let buf = t.backend().buffer();
+        // Both rows of the wrapped question, from the left border to the right one (the
+        // second row is padded), but not the answer. The cell after a wide char keeps no
+        // style of its own, so check lead cells and padding.
+        for (x, y) in [(1, 1), (2, 1), (3, 1), (1, 2), (11, 2), (18, 2)] {
+            assert_eq!(buf[(x, y)].bg, Color::Indexed(237), "({x}, {y})");
+        }
+        for x in [1, 5, 18] {
+            assert_ne!(buf[(x, 3)].bg, Color::Indexed(237), "answer x={x}");
+        }
+        assert_eq!(buf[(19, 1)].symbol(), "┃");
+        assert_eq!(buf[(1, 3)].symbol(), "回");
     }
 
     #[test]
