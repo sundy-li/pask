@@ -36,7 +36,7 @@ const WHEEL_LINES: i32 = 3;
 /// The input box grows with its text up to this many rows, then scrolls.
 const INPUT_ROWS: usize = 8;
 
-const HELP: &str = "Enter send · Shift/Alt-Enter or Ctrl-J new line · click a link to open · drag or double-click to copy · Ctrl-O this column only · wheel PgUp PgDn scroll · Tab column · /new · Ctrl-C stop / quit";
+const HELP: &str = "Enter send · Shift/Alt-Enter or Ctrl-J new line · click a link to open · drag or double-click to copy · Ctrl-O this column only · ↑ ↓ history · wheel PgUp PgDn scroll · Tab column · /new · Ctrl-C stop / quit";
 
 /// The TUI's colors, from the `[theme]` config section.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,11 +56,11 @@ impl Default for Theme {
     fn default() -> Self {
         Self {
             color: true,
-            question: Color::Yellow,
-            question_bg: Color::Indexed(236),
+            question: Color::Rgb(30, 64, 112),
+            question_bg: Color::Rgb(228, 236, 252),
             accent: Color::Blue,
-            code: Color::Indexed(252),
-            code_bg: Color::Indexed(235),
+            code: Color::Rgb(30, 41, 59),
+            code_bg: Color::Rgb(241, 245, 249),
             code_theme: Some(syntax::DEFAULT_THEME),
         }
     }
@@ -76,6 +76,13 @@ impl Theme {
                 Some(v) => v.parse().map_err(|_| anyhow::anyhow!("[theme] {key}: unknown color {v:?}")),
             }
         };
+        let dark = c.code_theme.as_deref().is_some_and(|s| s.ends_with(".dark") || s == "Solarized (dark)");
+        let code_bg = parse("code_bg", &c.code_bg, if dark { Color::Indexed(235) } else { d.code_bg })?;
+        let dark_band = match code_bg {
+            Color::Rgb(r, g, b) => 3 * u16::from(r) + 6 * u16::from(g) + u16::from(b) < 1280,
+            Color::Indexed(232..=243) | Color::Black | Color::DarkGray => true,
+            _ => false,
+        };
         Ok(Self {
             color: match c.color {
                 ColorMode::Auto => no_color.is_none_or(str::is_empty),
@@ -85,9 +92,10 @@ impl Theme {
             question: parse("question", &c.question, d.question)?,
             question_bg: parse("question_bg", &c.question_bg, d.question_bg)?,
             accent: parse("accent", &c.accent, d.accent)?,
-            code: parse("code", &c.code, d.code)?,
-            code_bg: parse("code_bg", &c.code_bg, d.code_bg)?,
+            code: parse("code", &c.code, if dark_band { Color::Indexed(252) } else { d.code })?,
+            code_bg,
             code_theme: match c.code_theme.as_deref() {
+                None if dark_band => Some("base16-ocean.dark"),
                 None => d.code_theme,
                 Some("none") => None,
                 Some(name) => Some(syntax::theme(name).map(|t| t.0).ok_or_else(|| {
@@ -118,7 +126,7 @@ impl Theme {
             heading: Style::new().fg(self.accent).add_modifier(Modifier::BOLD),
             bullet: Style::new().fg(self.accent),
             code,
-            fence: code.fg(Color::Indexed(245)).add_modifier(Modifier::ITALIC),
+            fence: code.add_modifier(Modifier::BOLD),
             quote: dim.add_modifier(Modifier::ITALIC),
             rule: dim,
             code_theme: self.code_theme.and_then(syntax::theme).map(|t| t.1),
@@ -130,6 +138,9 @@ pub async fn run(mut clients: Clients, first: Option<String>, live: bool, source
     // crossterm drops every color when NO_COLOR is set; the theme has the last word.
     crossterm::style::Colored::set_ansi_color_disabled(!theme.color);
     let app = RefCell::new(App::new(&clients.channels(), live, sources, theme));
+    if let Some(q) = &first {
+        app.borrow_mut().input.remember(q);
+    }
     let mut term = ratatui::try_init()?;
     let _ = crossterm::execute!(stdout(), EnableBracketedPaste, EnableMouseCapture);
     // Terminals with the kitty keyboard protocol (Ghostty, kitty, WezTerm, iTerm2 with
@@ -348,12 +359,12 @@ struct Turn {
 }
 
 impl Turn {
-    /// `⚡1.2s ⌛3.4s`: time to the first text and total time, counting up while answering.
+    /// `first 1.2s · total 3.4s`: time to the first text and total time, counting up while answering.
     fn timing(&self, now: Instant) -> String {
         let total = self.took.unwrap_or_else(|| now.saturating_duration_since(self.started));
         match self.first {
-            Some(f) => format!("⚡{} ⌛{}", secs(f), secs(total)),
-            None => format!("⌛{}", secs(total)),
+            Some(f) => format!("first {} · total {}", secs(f), secs(total)),
+            None => format!("total {}", secs(total)),
         }
     }
 }
@@ -611,6 +622,7 @@ impl App {
                     self.notice = Some("still answering; press Ctrl-C to stop".into());
                 } else if !q.is_empty() {
                     self.input.take();
+                    self.input.remember(&q);
                     return Action::Submit(q);
                 }
             }
@@ -627,11 +639,20 @@ impl App {
                     self.set_solo(Some(self.focus));
                 }
             }
+            KeyCode::Up if k.modifiers.contains(KeyModifiers::SHIFT) => self.scroll(-1),
+            KeyCode::Down if k.modifiers.contains(KeyModifiers::SHIFT) => self.scroll(1),
             // In a question of several lines ↑ ↓ move between them; past its first or
-            // last line they scroll the column.
-            KeyCode::Up if !self.input.line_up() => self.scroll(-1),
-            KeyCode::Down if !self.input.line_down() => self.scroll(1),
-            KeyCode::Up | KeyCode::Down => {}
+            // last line they go through the questions sent before.
+            KeyCode::Up => {
+                if !self.input.line_up() {
+                    self.input.older();
+                }
+            }
+            KeyCode::Down => {
+                if !self.input.line_down() {
+                    self.input.newer();
+                }
+            }
             KeyCode::PageUp => self.scroll_page(-1),
             KeyCode::PageDown => self.scroll_page(1),
             _ => self.input.key(k),
@@ -657,7 +678,8 @@ impl App {
     }
 
     fn draw(&mut self, f: &mut Frame) {
-        let rows = self.input.rows(f.area().width.saturating_sub(2)).len().min(INPUT_ROWS);
+        let inset = gutter(f.area().width);
+        let rows = self.input.rows(f.area().width.saturating_sub(2 + 2 * inset)).len().min(INPUT_ROWS);
         let input_height = u16::try_from(rows).unwrap_or(1) + 2;
         let [top, input, status] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(input_height), Constraint::Length(1)])
@@ -679,8 +701,21 @@ impl App {
             p.draw(f, cols[k], i == self.focus, now, self.live, self.sources, sel);
         }
         self.draw_input(f, input);
-        let status_text = self.notice.as_deref().unwrap_or(HELP);
-        f.render_widget(Paragraph::new(status_text).dim(), status);
+        let toggle = if self.solo.is_some() { "Ctrl-O all" } else { "Ctrl-O solo" };
+        let mut hints = String::new();
+        for hint in ["Enter send", "Shift-Enter newline", toggle, "Tab switch", "Drag copy", "/new", "/help"] {
+            let sep = if hints.is_empty() { "" } else { "   ·   " };
+            if hints.chars().count() + sep.chars().count() + hint.len() > usize::from(status.width) {
+                break;
+            }
+            hints.push_str(sep);
+            hints.push_str(hint);
+        }
+        let footer = match &self.notice {
+            Some(text) => Paragraph::new(text.as_str()),
+            None => Paragraph::new(hints).centered(),
+        };
+        f.render_widget(footer.fg(Color::DarkGray), status);
     }
 
     fn draw_input(&self, f: &mut Frame, area: Rect) {
@@ -690,11 +725,23 @@ impl App {
             (false, None) => " ask ".to_string(),
         };
         let accent = self.panes.first().map_or(Theme::default().accent, |p| p.theme.accent);
-        let block = Block::bordered().title(title).border_style(Style::new().fg(accent));
+        let pad = gutter(area.width);
+        let block = Block::bordered().border_type(BorderType::Rounded).padding(ratatui::widgets::Padding::horizontal(pad))
+            .title(title).border_style(Style::new().fg(accent));
         let inner = block.inner(area);
         let (shown, (x, y)) = self.input.view(inner.width, inner.height);
         f.render_widget(Paragraph::new(shown.into_iter().map(Line::from).collect::<Vec<_>>()).block(block), area);
         f.set_cursor_position(Position::new(inner.x + x, inner.y + y));
+    }
+}
+
+/// Leave narrow split panes compact; give long lines room on both sides.
+fn gutter(width: u16) -> u16 {
+    match width {
+        0..=33 => 0,
+        34..=71 => 1,
+        72..=119 => 2,
+        _ => 4,
     }
 }
 
@@ -719,19 +766,19 @@ impl Pane {
             },
             _ => ("", Color::DarkGray),
         };
-        // Like a selected browser tab: the focused column has a thick border in the accent
+        // Like a selected browser tab: the focused column has a rounded border in the accent
         // color and its name on a tab of it (reverse video, so the text takes the
         // terminal's background); the others recede to a thin gray border and a gray name.
-        // This is the column Ctrl-O, the arrow keys and PgUp/PgDn act on.
+        // This is the column Ctrl-O, Shift-↑ ↓ and PgUp/PgDn act on.
         let accent = self.theme.accent;
         let (border, border_type, name) = if focused {
             (
                 Style::new().fg(accent),
-                BorderType::Thick,
+                BorderType::Rounded,
                 Style::new().fg(accent).add_modifier(Modifier::BOLD | Modifier::REVERSED),
             )
         } else {
-            (Style::new().fg(Color::DarkGray), BorderType::Plain, Style::new().fg(Color::Gray))
+            (Style::new().fg(Color::DarkGray), BorderType::Plain, Style::new().fg(Color::DarkGray))
         };
         let mut title = vec![
             Span::styled(format!(" {} ", self.ch.label()), name),
@@ -739,15 +786,19 @@ impl Pane {
             Span::raw(" "),
         ];
         if let Some(Entry::Turn(t)) = self.blocks.last() {
-            title.push(Span::styled(t.timing(now), Style::new().fg(Color::DarkGray)));
+            let timing = if area.width >= 40 { t.timing(now) } else {
+                secs(t.took.unwrap_or_else(|| now.saturating_duration_since(t.started)))
+            };
+            title.push(Span::styled(timing, Style::new().fg(Color::DarkGray)));
             title.push(Span::raw(" "));
         }
         let title = Line::from(title);
-        let block = Block::bordered().border_type(border_type).title(title).border_style(border);
+        let pad = ratatui::widgets::Padding::horizontal(gutter(area.width));
+        let block = Block::bordered().border_type(border_type).padding(pad).title(title).border_style(border);
         let inner = block.inner(area);
         let width = usize::from(inner.width.max(1));
         let mut view = View { inner, ..Default::default() };
-        for (i, (md, block)) in self.lines(live, sources, width).into_iter().enumerate() {
+        for (i, (md, block)) in self.lines(live, sources, width, inner.height >= 8).into_iter().enumerate() {
             let MdLine { chars, style, spans, mut links } = md;
             view.rows.extend(wrap_ranges(&chars, width).into_iter().map(|(start, end)| Row { line: i, start, end }));
             for (s, e) in find_links(&chars) {
@@ -826,7 +877,7 @@ impl Pane {
 
     /// The pane's text as unwrapped lines, each with the block it belongs to. Answers are
     /// markdown; `width` is for rules.
-    fn lines(&self, live: bool, sources: bool, width: usize) -> Vec<(MdLine, Option<usize>)> {
+    fn lines(&self, live: bool, sources: bool, width: usize, spacious: bool) -> Vec<(MdLine, Option<usize>)> {
         let dim = Style::new().fg(Color::DarkGray);
         let md = self.theme.markdown();
         let mut all = vec![];
@@ -843,6 +894,9 @@ impl Pane {
             let q = question_style(&self.theme);
             for (i, l) in t.question.lines().enumerate() {
                 out.push(MdLine::plain(format!("{} {l}", if i == 0 { "›" } else { " " }), q));
+            }
+            if spacious {
+                out.push(MdLine::default());
             }
             let done = !matches!(t.state, TurnState::Answering);
             if (live || done) && !t.text.trim().is_empty() {
@@ -864,7 +918,9 @@ impl Pane {
                 TurnState::Failed(e) => out.push(MdLine::plain(format!("error: {e}"), Style::new().fg(Color::Red))),
                 TurnState::Stopped => out.push(MdLine::plain("(stopped)", dim)),
             }
-            out.push(MdLine::default());
+            if bi + 1 < self.blocks.len() {
+                out.push(MdLine::default());
+            }
             all.extend(out.into_iter().map(|l| (l, Some(bi))));
         }
         all
@@ -1076,6 +1132,11 @@ struct Input {
     cursor: usize,
     /// The last text cut by Ctrl-W/U/K or Alt-D/Backspace, for Ctrl-Y.
     killed: String,
+    /// The questions sent, oldest first, for ↑ ↓.
+    history: Vec<String>,
+    /// While going through `history`: the entry shown, and the text that was in the box
+    /// before, which ↓ past the newest entry brings back.
+    recall: Option<(usize, String)>,
 }
 
 impl Input {
@@ -1097,6 +1158,47 @@ impl Input {
     fn take(&mut self) -> String {
         self.cursor = 0;
         std::mem::take(&mut self.text)
+    }
+
+    /// Adds a sent question to the history, unless it repeats the last one, and stops
+    /// going through the history.
+    fn remember(&mut self, q: &str) {
+        if self.history.last().map(String::as_str) != Some(q) {
+            self.history.push(q.to_string());
+        }
+        self.recall = None;
+    }
+
+    /// Shows the question sent before the one shown; false if there is none.
+    fn older(&mut self) -> bool {
+        let i = self.recall.as_ref().map_or(self.history.len(), |r| r.0);
+        if i == 0 {
+            return false;
+        }
+        let draft = self.recall.take().map_or_else(|| self.text.clone(), |r| r.1);
+        self.show(self.history[i - 1].clone());
+        self.recall = Some((i - 1, draft));
+        true
+    }
+
+    /// Shows the question sent after the one shown, or past the newest one the text that
+    /// was in the box before; false when not going through the history.
+    fn newer(&mut self) -> bool {
+        let Some((i, draft)) = self.recall.take() else { return false };
+        match self.history.get(i + 1) {
+            Some(q) => {
+                self.show(q.clone());
+                self.recall = Some((i + 1, draft));
+            }
+            None => self.show(draft),
+        }
+        true
+    }
+
+    /// Replaces the text, with the cursor at its end.
+    fn show(&mut self, text: String) {
+        self.cursor = text.chars().count();
+        self.text = text;
     }
 
     /// Removes chars `from..to` and returns them.
@@ -1308,6 +1410,22 @@ mod tests {
     }
 
     #[test]
+    fn wide_panes_separate_questions_and_keep_link_targets_aligned() {
+        let mut app = App::new(&[Channel::Qq], true, false, Theme::default());
+        app.begin("问题");
+        app.delta(Channel::Qq, "[文档](https://example.org)");
+        let s = screen(&mut app, 140, 24);
+        let rows: Vec<_> = s.lines().collect();
+        assert!(rows[1].starts_with("│    › 问题"));
+        assert_eq!(rows[2].trim_matches('│').trim(), "");
+        assert!(rows[3].starts_with("│    文档"));
+        app.handle(mouse(MouseEventKind::Down(MouseButton::Left), 5, 3));
+        assert_eq!(app.handle(mouse(MouseEventKind::Up(MouseButton::Left), 5, 3)), Action::Open("https://example.org".into()));
+        let s = screen(&mut app, 28, 10);
+        assert!(s.lines().nth(2).unwrap().starts_with("│文档"));
+    }
+
+    #[test]
     fn questions_sit_on_a_band_across_the_column() {
         let mut app = App::new(&[Channel::Qq], true, false, Theme::default());
         app.begin("一个很长很长很长很长的问题");
@@ -1319,13 +1437,13 @@ mod tests {
         // second row is padded), but not the answer. The cell after a wide char keeps no
         // style of its own, so check lead cells and padding.
         for (x, y) in [(1, 1), (2, 1), (3, 1), (1, 2), (11, 2), (18, 2)] {
-            assert_eq!(buf[(x, y)].bg, Color::Indexed(236), "({x}, {y})");
-            assert_eq!(buf[(x, y)].fg, Color::Yellow, "({x}, {y})");
+            assert_eq!(buf[(x, y)].bg, Theme::default().question_bg, "({x}, {y})");
+            assert_eq!(buf[(x, y)].fg, Theme::default().question, "({x}, {y})");
         }
         for x in [1, 5, 18] {
-            assert_ne!(buf[(x, 3)].bg, Color::Indexed(236), "answer x={x}");
+            assert_ne!(buf[(x, 3)].bg, Theme::default().question_bg, "answer x={x}");
         }
-        assert_eq!(buf[(19, 1)].symbol(), "┃");
+        assert_eq!(buf[(19, 1)].symbol(), "│");
         assert_eq!(buf[(1, 3)].symbol(), "回");
     }
 
@@ -1357,7 +1475,7 @@ mod tests {
         };
         assert!(tab(&mut app, "元") && !tab(&mut app, "秘"));
         let s = screen(&mut app, 60, 8);
-        assert!(s.starts_with("┏ 元宝") && s.contains("┓┌ 秘塔"), "thick border on the focused column: {s}");
+        assert!(s.starts_with("╭ 元宝") && s.contains("╮┌ 秘塔"), "rounded border on the focused column: {s}");
         app.handle(key(KeyCode::Tab));
         assert!(!tab(&mut app, "元") && tab(&mut app, "秘"));
     }
@@ -1379,6 +1497,8 @@ mod tests {
         assert_eq!(Theme::from_config(&cfg("code_theme = \"none\""), None).unwrap().code_theme, None);
         let t = Theme::from_config(&cfg("code_theme = \"InspiredGitHub\""), None).unwrap();
         assert_eq!(t.code_theme, Some("InspiredGitHub"));
+        let dark = Theme::from_config(&cfg("code_theme = 'base16-ocean.dark'"), None).unwrap();
+        assert_eq!((dark.code, dark.code_bg), (Color::Indexed(252), Color::Indexed(235)));
         let e = Theme::from_config(&cfg("code_theme = \"monokai\""), None).unwrap_err().to_string();
         assert!(e.starts_with("[theme] code_theme: unknown theme \"monokai\"; use \"none\" or one of: ") && e.contains("Solarized (dark)"), "{e}");
         let e = Theme::from_config(&cfg("accent = \"blu\""), None).unwrap_err();
@@ -1412,11 +1532,11 @@ mod tests {
         let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false, Theme::default());
         app.begin("q");
         let s = screen(&mut app, 80, 8);
-        assert!(s.contains("元宝 … ⌛0.") && !s.contains('⚡'), "{s}");
+        assert!(s.contains("元宝 … total 0.") && !s.contains("first "), "{s}");
         app.delta(Channel::Qq, "\n");
-        assert!(!screen(&mut app, 80, 8).contains('⚡'), "blank text is not the first text");
+        assert!(!screen(&mut app, 80, 8).contains("first "), "blank text is not the first text");
         app.delta(Channel::Qq, "hi");
-        assert!(screen(&mut app, 80, 8).contains("元宝 … ⚡0."));
+        assert!(screen(&mut app, 80, 8).contains("元宝 … first 0."));
         app.answer(Channel::Qq, Ok(Answer { text: "hi".into(), ..Default::default() }));
         app.end();
         let s = screen(&mut app, 80, 8);
@@ -1429,7 +1549,7 @@ mod tests {
             })
             .unwrap();
         assert!(s.contains(&format!("元宝 ✓ {first}")), "{s}");
-        assert!(s.contains("秘塔 ■ ⌛"), "a stopped channel keeps its time: {s}");
+        assert!(s.contains("秘塔 ■ total"), "a stopped channel keeps its time: {s}");
         // Times stop counting once a channel is done.
         std::thread::sleep(Duration::from_millis(120));
         assert_eq!(screen(&mut app, 80, 8), s);
@@ -1609,7 +1729,7 @@ mod tests {
         let mut t = Terminal::new(TestBackend::new(30, 12)).unwrap();
         t.draw(|f| app.draw(f)).unwrap();
         let s = screen(&mut app, 30, 12);
-        for want in ["┃快排", "┃用 分治，见 文档。", "┃rust", "┃fn f() {}"] {
+        for want in ["│快排", "│用 分治，见 文档。", "│rust", "│fn f() {}"] {
             assert!(s.contains(want), "{want}: {s}");
         }
         assert!(!s.contains("**") && !s.contains("```") && !s.contains("##"), "{s}");
@@ -1617,8 +1737,8 @@ mod tests {
         assert_eq!(buf[(1, 2)].fg, Color::Blue, "heading");
         assert!(buf[(4, 3)].modifier.contains(Modifier::BOLD), "bold");
         // The code band reaches the right border.
-        assert_eq!(buf[(1, 5)].bg, Color::Indexed(235));
-        assert_eq!(buf[(28, 5)].bg, Color::Indexed(235));
+        assert_eq!(buf[(1, 5)].bg, Theme::default().code_bg);
+        assert_eq!(buf[(28, 5)].bg, Theme::default().code_bg);
         // The link text opens the link's URL.
         let (x, y) = cell_of(&app, 0, "文档");
         app.handle(mouse(MouseEventKind::Down(MouseButton::Left), x, y));
@@ -1700,7 +1820,7 @@ mod tests {
         assert_eq!(app.solo_channel(), Some(Channel::Metaso));
         let s = screen(&mut app, 60, 10);
         assert!(s.contains("秘塔") && !s.contains("元宝") && !s.contains("Kimi"), "{s}");
-        assert!(s.lines().next().unwrap().starts_with("┏ 秘塔") && s.lines().next().unwrap().ends_with('┓'), "full width: {s}");
+        assert!(s.lines().next().unwrap().starts_with("╭ 秘塔") && s.lines().next().unwrap().ends_with('╮'), "full width: {s}");
         assert!(s.contains("ask 秘塔 only"), "{s}");
         // Only the shown channel gets the next question.
         app.begin("q2");
@@ -1752,7 +1872,7 @@ mod tests {
         }
         app.handle(ctrl('e'));
         app.handle(key(KeyCode::Char('!')));
-        // On the first line ↑ scrolls instead and leaves the cursor alone.
+        // On the first line, with nothing sent yet, ↑ leaves the cursor alone.
         app.handle(key(KeyCode::Up));
         app.handle(key(KeyCode::Char('?')));
         assert_eq!(app.input.text, "第一行!?\n\n\n第二行");
@@ -1764,7 +1884,46 @@ mod tests {
         // The question shows on several lines.
         app.begin("第一行\n第二行");
         let s = screen(&mut app, 30, 14);
-        assert!(s.contains("┃› 第一行") && s.contains("┃  第二行"), "{s}");
+        assert!(s.contains("│› 第一行") && s.contains("│  第二行"), "{s}");
+    }
+
+    #[test]
+    fn up_and_down_go_through_the_questions_sent() {
+        let mut app = App::new(&[Channel::Qq], true, false, Theme::default());
+        let typed = |app: &mut App, s: &str| s.chars().for_each(|c| _ = app.handle(key(KeyCode::Char(c))));
+        for q in ["一", "二\n三", "二\n三"] {
+            app.input.insert_str(q);
+            app.handle(key(KeyCode::Enter));
+        }
+        // A repeat of the last question is kept once.
+        assert_eq!(app.input.history, ["一", "二\n三"]);
+        typed(&mut app, "草稿");
+        app.handle(key(KeyCode::Up));
+        assert_eq!((app.input.text.as_str(), app.input.cursor), ("二\n三", 3));
+        // In a recalled question of several lines ↑ first moves to its line above.
+        app.handle(key(KeyCode::Up));
+        assert_eq!((app.input.text.as_str(), app.input.cursor), ("二\n三", 1));
+        app.handle(key(KeyCode::Up));
+        assert_eq!(app.input.text, "一");
+        // Past the oldest ↑ stays.
+        app.handle(key(KeyCode::Up));
+        assert_eq!(app.input.text, "一");
+        app.handle(key(KeyCode::Down));
+        assert_eq!(app.input.text, "二\n三");
+        // Past the newest ↓ brings back what was being written.
+        app.handle(key(KeyCode::Down));
+        assert_eq!((app.input.text.as_str(), app.input.cursor), ("草稿", 2));
+        app.handle(key(KeyCode::Down));
+        assert_eq!(app.input.text, "草稿");
+        // A recalled question can be edited and sent again.
+        app.handle(key(KeyCode::Up));
+        app.handle(key(KeyCode::Up));
+        app.handle(key(KeyCode::Up));
+        typed(&mut app, "!");
+        assert_eq!(app.handle(key(KeyCode::Enter)), Action::Submit("一!".into()));
+        assert_eq!(app.input.history, ["一", "二\n三", "一!"]);
+        app.handle(key(KeyCode::Down));
+        assert_eq!(app.input.text, "");
     }
 
     #[test]

@@ -29,19 +29,19 @@ pub struct Config {
 #[serde(default, deny_unknown_fields)]
 pub struct ThemeConfig {
     pub color: ColorMode,
-    /// Your question's text. Default: yellow.
+    /// Your question's text. Default: navy.
     pub question: Option<String>,
-    /// The band behind your question. Default: 256-color gray 236.
+    /// The band behind your question. Default: pale blue.
     pub question_bg: Option<String>,
     /// The focused column's border and tab, the input box, headings and list bullets.
     /// Default: blue.
     pub accent: Option<String>,
-    /// Code text, inline and in code blocks. Default: 256-color gray 252.
+    /// Code text, inline and in code blocks. Default: slate.
     pub code: Option<String>,
-    /// The band behind code. Default: 256-color gray 235.
+    /// The band behind code. Default: light gray.
     pub code_bg: Option<String>,
     /// Syntax colors for code blocks: one of syntect's bundled themes, or "none".
-    /// Default: base16-ocean.dark.
+    /// Default: InspiredGitHub.
     pub code_theme: Option<String>,
 }
 

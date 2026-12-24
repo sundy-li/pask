@@ -12,7 +12,7 @@ use syntect::{
 };
 
 /// The color theme used unless `[theme] code_theme` names another.
-pub const DEFAULT_THEME: &str = "base16-ocean.dark";
+pub const DEFAULT_THEME: &str = "InspiredGitHub";
 
 /// Styles for char ranges, one list per line.
 pub type LineSpans = Vec<Vec<(usize, usize, Style)>>;

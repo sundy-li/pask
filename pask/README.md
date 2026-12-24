@@ -2,6 +2,8 @@
 
 pask asks several web AI search engines the same question at once and shows their answers side by side, as a multi-turn chat in the terminal. It talks to each site's own web API over plain HTTP; no browser runs while you chat.
 
+![pask in the TUI: 元宝, 秘塔, 智谱 and Kimi answering side by side](docs/screenshot.png)
+
 | Channel | Site | Web search | Login |
 |---|---|---|---|
 | `qq` | 元宝搜索 AI 模式, https://so.qq.com/ | yes | none |
@@ -58,11 +60,11 @@ A channel that cannot connect (not logged in, network error) still gets its colu
 
 The TUI shows one column per channel side by side, with an input box below for follow-ups. Answers stream into their columns as they arrive; with `-o text`, each answer shows only when it is complete.
 
-Each column title shows the channel's state and its timing for the latest question, for example `元宝 ✓ ⚡5.6s ⌛7.4s`:
+Each column title shows the channel's state and its timing for the latest question, for example `元宝 ✓ first 5.6s · total 7.4s` (below 40 columns only the total is shown):
 
 - `…` answering, `✓` done, `✗` error, `■` stopped
-- `⚡` time to the first piece of answer text
-- `⌛` total time; it counts up while the channel answers and stops when it finishes
+- `first` time to the first piece of answer text
+- `total` total time; it counts up while the channel answers and stops when it finishes
 
 | Key | Effect |
 |---|---|
@@ -74,7 +76,8 @@ Each column title shows the channel's state and its timing for the latest questi
 | Mouse wheel | scroll the column under the pointer |
 | Click, Tab, Shift-Tab | focus a column |
 | Ctrl-O | single-column mode: only the focused channel, full width, and only it gets the next questions. Tab / Shift-Tab switch to the next channel; Ctrl-O again shows every channel |
-| ↑ ↓, PgUp PgDn | scroll the focused column; scrolling back to the end follows new text again. In a question of several lines ↑ ↓ first move between its lines |
+| ↑ ↓ | go through the questions sent in this run (the text being written comes back after the newest). In a question of several lines ↑ ↓ first move between its lines |
+| Shift-↑ ↓, PgUp PgDn | scroll the focused column; scrolling back to the end follows new text again |
 | Ctrl-C | stop the answers still coming; quit when nothing is answering |
 
 The input box takes the usual readline (emacs-mode) keys:
@@ -95,7 +98,7 @@ On macOS the Alt keys need Option set to send Esc+ (iTerm2: Profiles → Keys; T
 
 In single-column mode the hidden channels keep their conversations; they just miss the questions asked meanwhile.
 
-Answers are drawn as markdown: headings, **bold**, *italic*, ~~strikethrough~~, `inline code`, fenced code blocks on a band with their language on the first row and syntax colors for that language (syntect's bundled syntaxes: Rust, Python, JavaScript/TypeScript, Go, C/C++, Java, shell, SQL, JSON, YAML and more; 24-bit colors when `COLORTERM=truecolor`, else the nearest of 256), lists, quotes, rules and tables; a `[text](url)` link shows its text and opens its URL. Copying a selection copies the text as shown; a double-click copies the answer's markdown. Your questions sit on a gray band in yellow, and the focused column has a thick blue border with its name on a blue tab; `[theme]` in the config file changes these colors. With `NO_COLOR` set (https://no-color.org) the TUI uses no colors and shows both in reverse video, unless `[theme] color = "always"`.
+Answers are drawn as markdown: headings, **bold**, *italic*, ~~strikethrough~~, `inline code`, fenced code blocks on a band with their language on the first row and syntax colors for that language (syntect's bundled syntaxes: Rust, Python, JavaScript/TypeScript, Go, C/C++, Java, shell, SQL, JSON, YAML and more; 24-bit colors when `COLORTERM=truecolor`, else the nearest of 256), lists, quotes, rules and tables; a `[text](url)` link shows its text and opens its URL. Copying a selection copies the text as shown; a double-click copies the answer's markdown. Questions use navy on pale blue, with a blank line before the answer when space permits. Wider panes add horizontal padding. The focused column has a rounded blue border and a blue tab;  `[theme]` in the config file changes these colors. With `NO_COLOR` set (https://no-color.org) the TUI uses no colors and shows both in reverse video, unless `[theme] color = "always"`.
 
 ## Logging in
 
@@ -147,15 +150,15 @@ path = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
 # "never" uses none. Without colors, highlights are reverse video.
 color = "auto"
 # A color is a name (yellow, light-blue, dark-gray, ...), a 256-color index ("236") or "#rrggbb".
-question = "yellow"     # your question's text
-question_bg = "236"     # the band behind your question
+question = "#1e4070"    # your question's text
+question_bg = "#e4ecfc"     # the band behind your question
 accent = "blue"         # the focused column's border and tab, the input box, headings, bullets
-code = "252"            # code text, inline and in code blocks
-code_bg = "235"         # the band behind code
-# Syntax colors in code blocks: base16-ocean.dark (default), base16-eighties.dark,
-# base16-mocha.dark, base16-ocean.light, InspiredGitHub, "Solarized (dark)",
+code = "#1e293b"        # inline code and unhighlighted code
+code_bg = "#f1f5f9"     # omit both code colors to follow the syntax palette
+# Syntax colors in code blocks: base16-ocean.dark, base16-eighties.dark,
+# base16-mocha.dark, base16-ocean.light, InspiredGitHub (default), "Solarized (dark)",
 # "Solarized (light)", or "none".
-code_theme = "base16-ocean.dark"
+code_theme = "InspiredGitHub"
 ```
 
 Keep the file at mode 600 (`chmod 600 ~/.config/pask/config.toml`); pask warns when a file holding a cookie is readable by others. The Kagi session is the first of `$PASK_KAGI_SESSION`, the `pask login kagi` session, `[kagi] session`, and the older `~/.config/pask/kagi_session` file.
