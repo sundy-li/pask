@@ -43,11 +43,9 @@ impl Doubao {
             .or_else(|| session.cookie_value("passport_csrf_token_default"));
         let ms_token = session.cookie_value("msToken");
         let http = reqwest::Client::builder().user_agent(USER_AGENT).build()?;
-        let conversation_id =
-            saved.and_then(|s| s["conversation_id"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
-        let local_conversation_id =
-            saved.and_then(|s| s["local_conversation_id"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
-        let bot_id = saved.and_then(|s| s["bot_id"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+        let conversation_id = saved.and_then(|s| json_id(&s["conversation_id"]));
+        let local_conversation_id = saved.and_then(|s| json_id(&s["local_conversation_id"]));
+        let bot_id = saved.and_then(|s| json_id(&s["bot_id"]));
         Ok(Self { http, cookie: session.cookie, csrf_token, ms_token, conversation_id, local_conversation_id, bot_id })
     }
 
@@ -242,11 +240,11 @@ impl Turn {
         let event_type = v["event_type"].as_i64().unwrap_or(0);
         let event_data = parse_nested_json(&v["event_data"]);
 
-        if let Some(cid) = event_data["conversation_id"].as_str().filter(|s| !s.is_empty() && *s != "0") {
-            self.conversation_id = Some(cid.to_string());
+        if let Some(cid) = extract_id(&[&event_data["conversation_id"], &v["conversation_id"], &event_data["conversation_info"]["conversation_id"]]) {
+            self.conversation_id = Some(cid);
         }
-        if let Some(bid) = event_data["bot_id"].as_str().filter(|s| !s.is_empty() && *s != "0") {
-            self.bot_id = Some(bid.to_string());
+        if let Some(bid) = extract_id(&[&event_data["bot_id"], &v["bot_id"], &event_data["conversation_info"]["bot_id"]]) {
+            self.bot_id = Some(bid);
         }
 
         match event_type {
@@ -266,14 +264,14 @@ impl Turn {
             2001 => {
                 let msg = parse_nested_json(&event_data["message"]);
                 if self.conversation_id.is_none()
-                    && let Some(cid) = msg["conversation_id"].as_str().filter(|s| !s.is_empty() && *s != "0")
+                    && let Some(cid) = json_id(&msg["conversation_id"])
                 {
-                    self.conversation_id = Some(cid.to_string());
+                    self.conversation_id = Some(cid);
                 }
                 if self.bot_id.is_none()
-                    && let Some(bid) = msg["bot_id"].as_str().filter(|s| !s.is_empty() && *s != "0")
+                    && let Some(bid) = json_id(&msg["bot_id"])
                 {
-                    self.bot_id = Some(bid.to_string());
+                    self.bot_id = Some(bid);
                 }
                 let content_type = msg["content_type"].as_i64().unwrap_or(0);
                 let content = parse_nested_json(&msg["content"]);
@@ -309,6 +307,21 @@ impl Turn {
         }
         Ok((Answer { text: self.text, related: self.related, sources: None }, self.conversation_id, self.bot_id))
     }
+}
+
+fn json_id(v: &Value) -> Option<String> {
+    match v {
+        Value::String(s) if !s.is_empty() && s != "0" => Some(s.clone()),
+        Value::Number(n) => {
+            let s = n.to_string();
+            (s != "0").then_some(s)
+        }
+        _ => None,
+    }
+}
+
+fn extract_id(candidates: &[&Value]) -> Option<String> {
+    candidates.iter().find_map(|v| json_id(v))
 }
 
 fn parse_nested_json(v: &Value) -> Value {
@@ -468,6 +481,61 @@ mod tests {
         let mut turn3 = Turn::new(None, None);
         let err3 = turn3.feed(r#"{"code":710022004,"msg":"verify required"}"#, &mut |_| {}).unwrap_err();
         assert!(format!("{err3:#}").contains("risk-control verification"));
+    }
+
+    #[test]
+    fn extracts_numeric_and_top_level_conversation_ids() {
+        let mut turn = Turn::new(None, None);
+        let mut out = String::new();
+        // Top-level numeric conversation_id and nested numeric bot_id
+        turn.feed(
+            &format!(
+                "data: {}",
+                json!({
+                    "event_type": 2001,
+                    "conversation_id": 7412345678901234567_u64,
+                    "event_data": json!({
+                        "bot_id": 7338286299411103781_u64,
+                        "message": {
+                            "content_type": 2001,
+                            "content": json!({ "text": "ok" }).to_string(),
+                        }
+                    }).to_string()
+                })
+            ),
+            &mut |d| out.push_str(d),
+        )
+        .unwrap();
+        turn.feed(&format!("data: {}", json!({ "event_type": 2003, "event_data": "{}" })), &mut |_| {}).unwrap();
+        let (ans, cid, bid) = turn.finish().unwrap();
+        assert_eq!(ans.text, "ok");
+        assert_eq!(cid.as_deref(), Some("7412345678901234567"));
+        assert_eq!(bid.as_deref(), Some("7338286299411103781"));
+
+        // Zero IDs must be ignored
+        let mut zero_turn = Turn::new(None, None);
+        zero_turn
+            .feed(
+                &format!(
+                    "data: {}",
+                    json!({
+                        "event_type": 2001,
+                        "conversation_id": 0,
+                        "event_data": json!({
+                            "conversation_id": 0,
+                            "message": {
+                                "conversation_id": 987654321_u64,
+                                "content_type": 2001,
+                                "content": json!({ "text": "hi" }).to_string(),
+                            }
+                        }).to_string()
+                    })
+                ),
+                &mut |_| {},
+            )
+            .unwrap();
+        let (_, cid2, _) = zero_turn.finish().unwrap();
+        assert_eq!(cid2.as_deref(), Some("987654321"));
     }
 
     #[test]
