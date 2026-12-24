@@ -11,6 +11,8 @@ pask asks several web AI search engines the same question at once and shows thei
 | `glm` | 智谱清言, https://chatglm.cn/ | yes | none for a few answers; `pask login glm` for more |
 | `kimi` | Kimi, https://www.kimi.com/ | yes | `pask login kimi` |
 | `kagi` | Kagi Quick Answer, follow-ups in Kagi Assistant | yes | `pask login kagi`, or a `kagi_session` cookie |
+| `gpt` | ChatGPT, https://chatgpt.com/ | when the model decides to | `pask login gpt` |
+| `gemini` | Gemini, https://gemini.google.com/ | when the model decides to | none (guests are blocked from some networks); `pask login gemini` |
 
 Without `-c` and without `channels` in the config file, pask asks `qq` and `metaso`.
 
@@ -103,14 +105,16 @@ Answers are drawn as markdown: headings, **bold**, *italic*, ~~strikethrough~~, 
 ## Logging in
 
 ```bash
-pask login kimi                 # also: glm, metaso, kagi
-pask login glm --browser edge   # pick the browser: chrome, edge, chromium, or a path
+pask login kimi                 # also: glm, metaso, kagi, gpt, gemini
+pask login glm --browser edge   # pick the browser: chrome, edge, chromium, ego (ego lite), or a path
 pask logout kimi                # forget the saved session
 ```
 
-`pask login <channel>` opens a Chrome, Edge or Chromium window on the site and waits while you log in there yourself (QR code, SMS, captcha: whatever the site asks). Once the site's cookies or localStorage show a login, pask saves them, closes the window, and exits. Ctrl-C, closing the window, or 15 minutes without a login cancels it.
+`pask login <channel>` opens a Chrome, Edge, Chromium or ego lite window on the site and waits while you log in there yourself (QR code, SMS, captcha: whatever the site asks). Once the site's cookies or localStorage show a login, pask saves them, closes the window, and exits. Ctrl-C, closing the window, or 15 minutes without a login cancels it.
 
-pask opens the first of: `--browser`, `[browser] path`, your system default browser when it is Chrome, Edge or Chromium, and the first of those installed. If a site's captcha misbehaves in one browser, try another with `--browser`.
+`gpt` and `gemini` sign in through Google's page, which refuses a browser that has a DevTools port open ("This browser or app may not be secure"). For them the window opens without the port: log in, then press Enter in the terminal (or quit the browser). pask then stops that browser, opens the same profile again with the port for a moment, reads the login, and closes it.
+
+pask opens the first of: `--browser`, `[browser] path`, your system default browser when it is Chrome, Edge, Chromium or ego lite, and the first of those installed. If a site's captcha misbehaves in one browser, try another with `--browser`.
 
 The window uses pask's own browser profile (`~/.config/pask/browser` for Chrome, `browser-edge` / `browser-chromium` for the others), apart from your everyday profile, so your own browser keeps running. pask reads the site's cookies from the browser while you log in, and touches the page itself (for localStorage) only once the cookies show a login. If a pask browser window is still open from an earlier `pask login` (one that failed or was cancelled, say), pask uses that window instead of starting a new one, so a login you already finished there is picked up at once. That profile keeps the login, so running `pask login` again after a session expires usually finishes on its own. Sessions are saved in `~/.config/pask/sessions/<channel>.json` (mode 600) and are never printed.
 
@@ -120,6 +124,8 @@ The window uses pask's own browser profile (`~/.config/pask/browser` for Chrome,
 | `glm` | cookies `chatglm_token` and `chatglm_refresh_token` are set and the token is not a guest's (guest tokens carry `is_guest: true`) | all chatglm.cn cookies and the page's device id `chatglm-deid`; pask refreshes the token itself and saves the new pair |
 | `metaso` | cookies `uid` and `sid` are set | all metaso.cn cookies; they are used before `[metaso] cookie` |
 | `kagi` | cookie `kagi_session` is set | all kagi.com cookies; `kagi_session` is used before `[kagi] session` |
+| `gpt` | cookie `__Secure-next-auth.session-token` (or its `.0`, `.1` parts) is set | all chatgpt.com cookies and the page's `accessToken` from `/api/auth/session` (valid 10 days); pask gets a new one from the session cookie and saves it |
+| `gemini` | cookies `__Secure-1PSID` and `__Secure-1PSIDTS` are set | all google.com cookies; when the page stops showing a login, pask renews `__Secure-1PSIDTS` through `accounts.google.com/RotateCookies` and saves it |
 
 Logging in drives a site's web API with your account, which its terms may not allow; use an account you are fine with.
 
@@ -140,9 +146,19 @@ session = "..."
 # metaso gives visitors. A `pask login metaso` session is used before this.
 cookie = "..."
 
+[gpt]
+# Ask ChatGPT in temporary chats, which stay out of your ChatGPT history and memory
+# (follow-ups still work). Default: true; false asks in normal chats.
+temporary = true
+
+[gemini]
+# Ask Gemini in temporary chats, which stay out of your Gemini history (follow-ups still
+# work). Default: true; false asks in normal chats.
+temporary = true
+
 [browser]
 # The browser `pask login` opens. Default: the system default browser when it is
-# Chrome, Edge or Chromium, else the first of those installed. `--browser` overrides it.
+# Chrome, Edge, Chromium or ego lite, else the first of those installed. `--browser` overrides it.
 path = "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge"
 
 [theme]
@@ -231,6 +247,8 @@ printf '' | pask -c qq -o json --resume "$s" -q 我叫什么名字
 - **智谱清言** answers a guest a few times per device, then `chat/stream` replies `您已多次体验过对话, 请登录后继续使用`, and pask shows that with a hint to run `pask login glm`.
 - **Kagi**: each first question uses one search from the account's quota; follow-ups go through Kagi Assistant and count toward its interaction limit instead. Trial accounts get 100 searches in total, and they do not reset; the search stream reports what is left as `free_search_remaining`, and pask names it in the error once it reaches 0. Paid Starter plans reset monthly ([Kagi plan types](https://help.kagi.com/kagi/plans/plan-types.html)). To set the cookie by hand instead of `pask login kagi`: log in to kagi.com, open DevTools → Application → Cookies → `https://kagi.com`, and copy the value of `kagi_session`.
 - **Kimi**: every question adds a chat to your Kimi history.
+- **ChatGPT** needs a login: logged-out requests get `403 Unusual activity has been detected`. By default pask asks in temporary chats (`[gpt] temporary`), which do not show up in your history or touch ChatGPT's memory; with `temporary = false` every run adds chats to your history.
+- **Gemini** answers a guest only from some networks. From others, including many datacenter and proxy IPs, every question gets `Gemini 尚未在你所在的地区推出。（1060）` (error 1060), and the same IP can switch between working and not. A login may help. By default pask asks in temporary chats (`[gemini] temporary`), which do not show up in your Gemini history.
 
 ## Channel protocols
 
@@ -314,6 +332,29 @@ Follow-ups continue `thread_id` in Kagi Assistant. This is the same thread the p
 3. `GET https://assistant.kagi.com/api/v2/turns/<turn>/stream` (SSE) sends `event` objects: `node.created` / `node.delta` / `node.completed`, then `turn.completed`. The answer is the `node.delta` text of nodes created with `payload.kind == "text"`. Nodes with `kind == "activity"` are the model's thinking. The last line is `{"is_final": true, "billing": {...}}`.
 
 Without the cookie, every endpoint returns `401 not_authenticated`. Logged-out visitors get a guest session only after passing a Cloudflare Turnstile check on the page, so pask does not try that.
+
+### ChatGPT
+
+These requests were captured from a logged-in browser (December 2026).
+
+1. `GET https://chatgpt.com/api/auth/session` with the next-auth session cookie returns `accessToken`, a JWT valid for 10 days. Every API call sends it as `Authorization: Bearer`, with `oai-device-id` (the `oai-did` cookie).
+2. `POST /backend-api/sentinel/chat-requirements` with `{"p": "gAAAAAC" + base64(JSON fingerprint)}`. The fingerprint is 25 fields in the page script's order (screen size, `Date.toString()`, user agent, language, a navigator/document/window key, `performance.now()`, a uuid, …). The reply has `token`, `proofofwork: {required, seed, difficulty}`, and also `turnstile` and `so` challenges (VM bytecode in `dx` / `collector_dx`).
+3. Proof of work: set fingerprint field 3 to the attempt number and field 9 to the elapsed milliseconds, base64 it, and stop when the page's FNV-1a hash (32-bit FNV-1a with a murmur3-style finish, 8 hex digits) of `seed + base64` is at or below `difficulty` in its first `len(difficulty)` digits. The token is `gAAAAAB` + base64 + `~S`.
+4. `POST /backend-api/conversation` (SSE) with `openai-sentinel-chat-requirements-token` and `openai-sentinel-proof-token`. Logged in, the Turnstile and `so` tokens can be left out; logged out (`/backend-anon/…`) the request then gets `403 Unusual activity has been detected from your device`. The body is `{action: "next", messages: [{id, author: {role: "user"}, content: {content_type: "text", parts: [question]}}], parent_message_id, conversation_id?, model: "auto", history_and_training_disabled, timezone, …}`. `history_and_training_disabled: true` is the page's temporary chat.
+5. Without `supported_encodings: ["v1"]` (the page sends it and gets JSON-patch deltas instead), every event carries the whole message so far. The answer is the `assistant` message with `recipient: "all"`, `content_type: "text"` and `channel: "final"`; messages to tools (`web.run`, `bio` for memory) and `thoughts` are not. `content.parts[0]` may contain UI markup (`<box>`, `<Link ref=…/>`); `metadata.model_dil_v2.fallbackMarkdown` has the same answer as markdown.
+6. The markdown holds private-use markers `U+E200 kind U+E202 arg … U+E201`: `cite` with refs like `turn682998search1`, `url` with a title and a URL or ref, `entity` with a JSON array whose second item is the name. A ref's last part (`search` + index) matches `ref_id.ref_type` / `ref_index` of an entry in `metadata.search_result_groups`, which has the title and URL.
+7. Multi-turn: send `conversation_id` and `parent_message_id` = the previous answer's message id.
+
+### Gemini
+
+Captured from a guest session (December 2026), following [Gemini-API](https://github.com/HanaokaYuzu/Gemini-API). The web app itself now streams through `geminiweb-pa.clients6.google.com/v1/processSession` (WebChannel); the older endpoint below still answers.
+
+1. A guest first gets `https://www.google.com/` for its cookies (`NID`, `AEC`, …). Then `GET https://gemini.google.com/app`; the page has `"cfb2h"` (build label, the `bl` query value), `"FdrFJe"` (session id, `f.sid`) and, logged in, `"SNlM0e"` (the `at` form value; guests send it empty). The page sends a 20 KB `content-security-policy` header, over hyper's default HTTP/2 header limit.
+2. `POST /_/BardChatUi/data/assistant.lamda.BardFrontendService/StreamGenerate?hl=…&_reqid=…&rt=c&bl=…&f.sid=…`, form `at=…&f.req=[null, "<inner>"]`, headers `x-same-domain: 1` and `x-goog-ext-525005358-jspb: ["<UUID>",1]`. `<inner>` is a JSON array of 81 slots: `[0]` = `[question, 0, null, null, null, null, 0]`, `[1]` = `[language]`, `[2]` = the conversation metadata, `[7]` = 1 (streaming), `[59]` = the same UUID, and a few constant flags.
+3. The reply is `)]}'`, then lines of byte counts and JSON arrays of parts. A `["wrb.fr", null, "<JSON>"]` part holds `[_, [cid, rid], …, [candidates]]`; candidate `[0]` is `rcid`, `[1][0]` the answer so far (the whole of it in every part). `[25]` is a context string for the next turn. Placeholder links `http://googleusercontent.com/<kind>/<n>` stand where attachments go.
+4. Errors come as a part with no payload and `[code, null, message]` at `[5][2][0][1]`: 1037 usage limit, 1060 `Gemini 尚未在你所在的地区推出` (region or IP).
+5. Multi-turn: send `[cid, rid, rcid, null × 6, context]` as `[2]`. `[45]` = 1 makes it a temporary chat, kept out of the history.
+6. Logged in, the request carries the google.com cookies. When the page has no `SNlM0e`, `POST https://accounts.google.com/RotateCookies` with `[000,"-0000000000000000000"]` sets a new `__Secure-1PSIDTS`.
 
 ### Google AI Mode (not implemented)
 

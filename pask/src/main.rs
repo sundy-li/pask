@@ -1,5 +1,7 @@
 mod chatglm;
+mod chatgpt;
 mod config;
+mod gemini;
 mod kagi;
 mod kimi;
 mod login;
@@ -22,6 +24,8 @@ use futures_util::{StreamExt, stream::FuturesUnordered};
 use rustyline::{DefaultEditor, error::ReadlineError};
 
 use chatglm::Chatglm;
+use chatgpt::Chatgpt;
+use gemini::Gemini;
 use kagi::Kagi;
 use kimi::Kimi;
 use metaso::Metaso;
@@ -55,6 +59,10 @@ pub enum Channel {
     Kimi,
     /// Kagi Quick Answer, follow-ups in Kagi Assistant (needs a kagi_session)
     Kagi,
+    /// ChatGPT (chatgpt.com), needs `pask login gpt`
+    Gpt,
+    /// Gemini (gemini.google.com), as a guest or with `pask login gemini`
+    Gemini,
 }
 
 impl Channel {
@@ -66,6 +74,8 @@ impl Channel {
             Channel::Glm => "glm",
             Channel::Kimi => "kimi",
             Channel::Kagi => "kagi",
+            Channel::Gpt => "gpt",
+            Channel::Gemini => "gemini",
         }
     }
 
@@ -77,6 +87,8 @@ impl Channel {
             Channel::Glm => "智谱",
             Channel::Kimi => "Kimi",
             Channel::Kagi => "Kagi",
+            Channel::Gpt => "ChatGPT",
+            Channel::Gemini => "Gemini",
         }
     }
 }
@@ -125,7 +137,7 @@ enum Command {
     Login {
         #[arg(value_enum)]
         channel: Channel,
-        /// Browser to open: chrome, edge, chromium, or a path. Default: `[browser] path`,
+        /// Browser to open: chrome, edge, chromium, ego (ego lite), or a path. Default: `[browser] path`,
         /// else the system default browser when it is one of those, else the first installed.
         #[arg(long, value_name = "NAME|PATH")]
         browser: Option<String>,
@@ -288,6 +300,16 @@ async fn connect(
                 None => Kagi::new(s)?,
             });
         }
+        Channel::Gpt => {
+            let Some(session) = config::load_session(Channel::Gpt)? else {
+                anyhow::bail!("not logged in to ChatGPT; {}", login::hint(Channel::Gpt));
+            };
+            clients.gpt = Some(Chatgpt::connect(session, cfg.gpt.temporary, saved).await?);
+        }
+        Channel::Gemini => {
+            let login = config::load_session(Channel::Gemini)?;
+            clients.gemini = Some(Gemini::connect(login, cfg.gemini.temporary, saved).await?);
+        }
     }
     Ok(())
 }
@@ -300,6 +322,8 @@ pub struct Clients {
     pub glm: Option<Chatglm>,
     pub kimi: Option<Kimi>,
     pub kagi: Option<Kagi>,
+    pub gpt: Option<Chatgpt>,
+    pub gemini: Option<Gemini>,
     /// Channels that could not connect, and why.
     pub failed: Vec<(Channel, String)>,
 }
@@ -317,6 +341,8 @@ impl Clients {
                     Channel::Glm => self.glm.is_some(),
                     Channel::Kimi => self.kimi.is_some(),
                     Channel::Kagi => self.kagi.is_some(),
+                    Channel::Gpt => self.gpt.is_some(),
+                    Channel::Gemini => self.gemini.is_some(),
                 };
                 up || self.failed.iter().any(|(c, _)| *c == ch)
             })
@@ -330,6 +356,8 @@ impl Clients {
         self.glm.iter_mut().for_each(Chatglm::reset);
         self.kimi.iter_mut().for_each(Kimi::reset);
         self.kagi.iter_mut().for_each(Kagi::reset);
+        self.gpt.iter_mut().for_each(Chatgpt::reset);
+        self.gemini.iter_mut().for_each(Gemini::reset);
     }
 
     /// Each channel's conversation state, for `--resume`.
@@ -349,6 +377,12 @@ impl Clients {
         }
         if let Some(c) = &self.kagi {
             m.insert("kagi".into(), c.state());
+        }
+        if let Some(c) = &self.gpt {
+            m.insert("gpt".into(), c.state());
+        }
+        if let Some(c) = &self.gemini {
+            m.insert("gemini".into(), c.state());
         }
         m.into()
     }
@@ -380,6 +414,14 @@ impl Clients {
         }
         if let Some(c) = self.kagi.as_mut().filter(|_| asked(Channel::Kagi)) {
             let ch = Channel::Kagi;
+            tasks.push(Box::pin(async move { (ch, c.ask(q, &mut |d| on_delta(ch, d)).await) }));
+        }
+        if let Some(c) = self.gpt.as_mut().filter(|_| asked(Channel::Gpt)) {
+            let ch = Channel::Gpt;
+            tasks.push(Box::pin(async move { (ch, c.ask(q, &mut |d| on_delta(ch, d)).await) }));
+        }
+        if let Some(c) = self.gemini.as_mut().filter(|_| asked(Channel::Gemini)) {
+            let ch = Channel::Gemini;
             tasks.push(Box::pin(async move { (ch, c.ask(q, &mut |d| on_delta(ch, d)).await) }));
         }
         for (ch, why) in self.failed.iter().filter(|(ch, _)| asked(*ch)) {

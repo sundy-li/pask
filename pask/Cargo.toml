@@ -15,7 +15,7 @@ hex = "0.4.3"
 md-5 = "0.10"
 rand = "0.8"
 ratatui = "0.30.2"
-reqwest = { version = "0.13.5", features = ["stream", "json", "gzip", "query"] }
+reqwest = { version = "0.13.5", features = ["stream", "json", "gzip", "query", "form", "cookies"] }
 rustyline = "19.0.0"
 serde = { version = "1.0.230", features = ["derive"] }
 serde_json = { version = "1.0.157", features = ["preserve_order"] }

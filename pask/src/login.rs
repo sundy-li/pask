@@ -32,11 +32,28 @@ pub struct Site {
     pub need_storage: &'static [&'static str],
     /// A further check on the cookies, for sites that also hand out guest sessions.
     pub logged_in: fn(&[(String, String)]) -> bool,
+    /// JavaScript run in a page of `origin` once the cookies show a login, for values the
+    /// page has to fetch. It evaluates to (a promise of) a JSON object of strings, which
+    /// is saved along with the localStorage values.
+    pub script: Option<&'static str>,
+    /// Google refuses to sign in a browser that has a DevTools port open ("This browser or
+    /// app may not be secure"). For sites that sign in with Google, the login happens in a
+    /// plain window first; pask reads the cookies afterwards from the same profile.
+    pub plain: bool,
 }
 
 fn any_session(_: &[(String, String)]) -> bool {
     true
 }
+
+/// ChatGPT's next-auth session cookie; a large one is split into `.0`, `.1`, ...
+fn chatgpt_logged_in(cookies: &[(String, String)]) -> bool {
+    cookies.iter().any(|(k, v)| k.starts_with("__Secure-next-auth.session-token") && !v.is_empty())
+}
+
+/// Saves the session's access token, which the page only gets from `/api/auth/session`.
+const CHATGPT_SCRIPT: &str = "fetch('/api/auth/session').then(r => r.json()).then(s => \
+     JSON.stringify(s.accessToken ? {access_token: s.accessToken} : {}))";
 
 /// 智谱清言 gives every visitor a guest `chatglm_token`, whose JWT has `is_guest: true`; a
 /// login replaces it with one that has no `is_guest` claim.
@@ -67,6 +84,8 @@ pub fn site(ch: Channel) -> Option<Site> {
             need_cookies: &[],
             need_storage: &["access_token", "refresh_token"],
             logged_in: any_session,
+            script: None,
+            plain: false,
         }),
         Channel::Glm => Some(Site {
             url: "https://chatglm.cn/",
@@ -77,6 +96,8 @@ pub fn site(ch: Channel) -> Option<Site> {
             need_cookies: &["chatglm_token", "chatglm_refresh_token"],
             need_storage: &["chatglm-deid"],
             logged_in: glm_logged_in,
+            script: None,
+            plain: false,
         }),
         Channel::Metaso => Some(Site {
             url: "https://metaso.cn/",
@@ -86,6 +107,8 @@ pub fn site(ch: Channel) -> Option<Site> {
             need_cookies: &["uid", "sid"],
             need_storage: &[],
             logged_in: any_session,
+            script: None,
+            plain: false,
         }),
         Channel::Kagi => Some(Site {
             url: "https://kagi.com/signin",
@@ -95,6 +118,31 @@ pub fn site(ch: Channel) -> Option<Site> {
             need_cookies: &["kagi_session"],
             need_storage: &[],
             logged_in: any_session,
+            script: None,
+            plain: false,
+        }),
+        Channel::Gpt => Some(Site {
+            url: "https://chatgpt.com/auth/login",
+            domain: "chatgpt.com",
+            origin: "https://chatgpt.com",
+            storage: &[],
+            need_cookies: &[],
+            need_storage: &["access_token"],
+            logged_in: chatgpt_logged_in,
+            script: Some(CHATGPT_SCRIPT),
+            plain: true,
+        }),
+        // Google's login cookies are on .google.com; all of them go with each request.
+        Channel::Gemini => Some(Site {
+            url: "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fgemini.google.com%2Fapp",
+            domain: "google.com",
+            origin: "https://gemini.google.com",
+            storage: &[],
+            need_cookies: &["__Secure-1PSID", "__Secure-1PSIDTS"],
+            need_storage: &[],
+            logged_in: any_session,
+            script: None,
+            plain: true,
         }),
         Channel::Qq => None,
     }
@@ -116,21 +164,42 @@ pub async fn login(ch: Channel, flag: Option<&str>, configured: Option<&Path>) -
     let profile = config::dir().join(profile_dir(&exe));
     config::create_private_dir(&profile)?;
     eprintln!("pask: opening {}", exe.display());
-    let mut window = match Window::attach(&profile, site.url).await {
-        Some(w) => {
-            eprintln!("pask: using the pask browser window that is already open");
-            w
+    let (mut window, wait) = if site.plain {
+        // A pask window left open from an earlier login has the DevTools port; close it
+        // so the plain window does not open inside it.
+        if let Some(w) = Window::attach(&profile, "about:blank").await {
+            w.close().await;
         }
-        None => Window::open(&exe, &profile, site.url)?,
+        tokio::select! {
+            r = plain_login(&exe, &profile, ch, &site) => r?,
+            _ = tokio::signal::ctrl_c() => bail!("cancelled"),
+        }
+        eprintln!("pask: reading the {} login from the browser profile…", ch.label());
+        (Window::open(&exe, &profile, site.origin)?, Duration::from_secs(60))
+    } else {
+        let w = match Window::attach(&profile, site.url).await {
+            Some(w) => {
+                eprintln!("pask: using the pask browser window that is already open");
+                w
+            }
+            None => Window::open(&exe, &profile, site.url)?,
+        };
+        eprintln!(
+            "pask: log in to {} in the browser window that just opened ({}). Waiting… (Ctrl-C to cancel)",
+            ch.label(),
+            site.url
+        );
+        (w, Duration::from_secs(15 * 60))
     };
-    eprintln!(
-        "pask: log in to {} in the browser window that just opened ({}). Waiting… (Ctrl-C to cancel)",
-        ch.label(),
-        site.url
-    );
     let r = tokio::select! {
-        r = wait_for_login(&mut window, &site) => r,
+        r = wait_for_login(&mut window, &site, wait) => r,
         _ = tokio::signal::ctrl_c() => Err(anyhow!("cancelled")),
+    };
+    let r = match r {
+        Err(e) if site.plain && e.to_string().starts_with("gave up") => {
+            Err(anyhow!("no {} login found in the browser profile; run `pask login {}` again", ch.label(), ch.id()))
+        }
+        r => r,
     };
     window.close().await;
     let session = r?;
@@ -149,21 +218,25 @@ pub fn logout(ch: Channel) -> Result<()> {
     Ok(())
 }
 
-async fn wait_for_login(w: &mut Window, site: &Site) -> Result<Session> {
-    let deadline = Instant::now() + Duration::from_secs(15 * 60);
+async fn wait_for_login(w: &mut Window, site: &Site, wait: Duration) -> Result<Session> {
+    let deadline = Instant::now() + wait;
     loop {
         if w.exited() {
             bail!("the browser window was closed before the login finished");
         }
         if Instant::now() > deadline {
-            bail!("gave up waiting for the login after 15 minutes");
+            bail!("gave up waiting for the login after {} minutes", wait.as_secs().div_ceil(60));
         }
         // Cookies come from the browser itself; reading localStorage means attaching to the
         // page, so wait with that until the cookies show a login (captchas may notice it).
         let cookies = w.cdp.cookies(site).await?;
         let has_cookies = site.need_cookies.iter().all(|n| cookies.iter().any(|(k, v)| k == n && !v.is_empty()))
             && (site.logged_in)(&cookies);
-        let storage = if site.storage.is_empty() || !has_cookies { Default::default() } else { w.cdp.storage(site).await? };
+        let storage = if (site.storage.is_empty() && site.script.is_none()) || !has_cookies {
+            Default::default()
+        } else {
+            w.cdp.storage(site).await?
+        };
         let has_storage = site.need_storage.iter().all(|k| storage.get(*k).is_some_and(|v| !v.is_empty()));
         if has_cookies && has_storage {
             let cookie = cookies.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("; ");
@@ -174,11 +247,64 @@ async fn wait_for_login(w: &mut Window, site: &Site) -> Result<Session> {
     }
 }
 
+/// Opens `site.url` in a window without the DevTools port and waits until the user quits
+/// the browser or presses Enter; then stops the browser cleanly so the profile has the
+/// login on disk.
+async fn plain_login(exe: &Path, profile: &Path, ch: Channel, site: &Site) -> Result<()> {
+    let mut child = Command::new(exe)
+        .arg(format!("--user-data-dir={}", profile.display()))
+        .args(["--no-first-run", "--no-default-browser-check", "--new-window", site.url])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .with_context(|| format!("start {}", exe.display()))?;
+    eprintln!(
+        "pask: log in to {} in the browser window that just opened ({}), then press Enter here \
+         (or quit the browser). Ctrl-C cancels.",
+        ch.label(),
+        site.url
+    );
+    let enter = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = enter.clone();
+    // Stdin at its end (not a terminal) never counts as Enter.
+    std::thread::spawn(move || {
+        let mut line = String::new();
+        if std::io::stdin().read_line(&mut line).is_ok_and(|n| n > 0) {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    });
+    let deadline = Instant::now() + Duration::from_secs(15 * 60);
+    loop {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return Ok(());
+        }
+        if enter.load(std::sync::atomic::Ordering::Relaxed) || Instant::now() > deadline {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+    }
+    // SIGTERM makes Chromium quit cleanly and write its cookies.
+    let _ = Command::new("kill").args(["-TERM", &child.id().to_string()]).status();
+    for _ in 0..100 {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(())
+}
+
 /// Browsers `pask login` can drive: name, macOS bundle id, app path, Linux command names.
-const BROWSERS: [(&str, &str, &str, &[&str]); 3] = [
+/// ego lite is Chromium-based and takes the same `--user-data-dir` and
+/// `--remote-debugging-port` flags.
+const BROWSERS: [(&str, &str, &str, &[&str]); 4] = [
     ("chrome", "com.google.chrome", "Google Chrome.app/Contents/MacOS/Google Chrome", &["google-chrome", "google-chrome-stable"]),
     ("edge", "com.microsoft.edgemac", "Microsoft Edge.app/Contents/MacOS/Microsoft Edge", &["microsoft-edge", "microsoft-edge-stable"]),
     ("chromium", "org.chromium.chromium", "Chromium.app/Contents/MacOS/Chromium", &["chromium", "chromium-browser"]),
+    ("ego", "com.citrolabs.ego.lite", "ego lite.app/Contents/MacOS/ego lite", &[]),
 ];
 
 /// The browser to open, the first of: `--browser` (a name from [`BROWSERS`] or a path),
@@ -193,7 +319,7 @@ fn find_browser(flag: Option<&str>, configured: Option<&Path>) -> Result<PathBuf
         if p.exists() {
             return Ok(p);
         }
-        bail!("--browser {f}: not chrome, edge, chromium or an existing path");
+        bail!("--browser {f}: not chrome, edge, chromium, ego or an existing path");
     }
     if let Some(p) = configured {
         if p.exists() {
@@ -210,7 +336,7 @@ fn find_browser(flag: Option<&str>, configured: Option<&Path>) -> Result<PathBuf
     BROWSERS
         .iter()
         .find_map(installed)
-        .ok_or_else(|| anyhow!("no Chrome, Edge or Chromium found; pass --browser or set [browser] path"))
+        .ok_or_else(|| anyhow!("no Chrome, Edge, Chromium or ego lite found; pass --browser or set [browser] path"))
 }
 
 fn installed(b: &(&str, &str, &str, &[&str])) -> Option<PathBuf> {
@@ -423,16 +549,20 @@ impl Cdp {
         Ok(Some(s))
     }
 
-    /// The `site.storage` localStorage values of the first open page of `site.origin`.
+    /// The `site.storage` localStorage values of the first open page of `site.origin`, and
+    /// the values `site.script` gives there.
     async fn storage(&mut self, site: &Site) -> Result<std::collections::BTreeMap<String, String>> {
         let Some(session) = self.page_session(site).await? else {
             return Ok(Default::default());
         };
         let keys = serde_json::to_string(site.storage)?;
-        let expr = format!(
-            "JSON.stringify(Object.fromEntries({keys}.map(k => [k, localStorage.getItem(k)]).filter(e => e[1])))"
-        );
-        let r = match self.call(Some(&session), "Runtime.evaluate", json!({"expression": expr, "returnByValue": true})).await {
+        let local = format!("Object.fromEntries({keys}.map(k => [k, localStorage.getItem(k)]).filter(e => e[1]))");
+        let expr = match site.script {
+            Some(s) => format!("Promise.resolve({s}).then(j => JSON.stringify({{...{local}, ...JSON.parse(j)}}))"),
+            None => format!("JSON.stringify({local})"),
+        };
+        let params = json!({"expression": expr, "returnByValue": true, "awaitPromise": true});
+        let r = match self.call(Some(&session), "Runtime.evaluate", params).await {
             Ok(r) => r,
             // The page navigated or closed; attach again next time.
             Err(_) => {
@@ -484,11 +614,11 @@ mod tests {
 
     #[test]
     fn every_login_channel_has_a_site() {
-        for ch in [Channel::Kimi, Channel::Metaso, Channel::Kagi, Channel::Glm] {
+        for ch in [Channel::Kimi, Channel::Metaso, Channel::Kagi, Channel::Glm, Channel::Gpt, Channel::Gemini] {
             let s = site(ch).unwrap();
             assert!(s.url.starts_with(s.origin) || s.url.contains(s.domain));
             assert!(!s.need_cookies.is_empty() || !s.need_storage.is_empty());
-            assert!(s.need_storage.iter().all(|k| s.storage.contains(k)));
+            assert!(s.need_storage.iter().all(|k| s.storage.contains(k) || s.script.is_some()));
             assert!(hint(ch).contains(&format!("pask login {}", ch.id())));
         }
         assert!(site(Channel::Qq).is_none());
@@ -511,6 +641,7 @@ mod tests {
         assert_eq!(profile_dir(Path::new("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome")), "browser");
         assert_eq!(profile_dir(Path::new("/usr/bin/chromium-browser")), "browser-chromium");
         assert_eq!(profile_dir(Path::new("/opt/Brave Browser")), "browser-brave-browser");
+        assert_eq!(profile_dir(Path::new("/Applications/ego lite.app/Contents/MacOS/ego lite")), "browser-ego");
         let ls = json!({"LSHandlers": [
             {"LSHandlerURLScheme": "mailto", "LSHandlerRoleAll": "com.apple.mail"},
             {"LSHandlerURLScheme": "https", "LSHandlerRoleAll": "com.microsoft.EdgeMac"},

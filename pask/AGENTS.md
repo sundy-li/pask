@@ -14,7 +14,9 @@ Rust CLI that asks several web AI search engines in parallel, as a multi-turn ch
 - `src/metaso.rs`: 秘塔 AI 搜索 (metaso.cn). Pure HTTP; token from the home page, `tid` visitor cookie.
 - `src/chatglm.rs`: 智谱清言 (chatglm.cn), as a guest or with a `pask login glm` session. Pure HTTP; ported `X-Sign`, guest token from `guest/access`, logged-in tokens refreshed through `user/refresh`.
 - `src/kimi.rs`: Kimi (kimi.com), logged in. Connect-protocol streaming; refreshes its 15-minute token and saves the rotated pair.
-- `src/login.rs`: `pask login`/`logout`: a browser with pask's own profile, a minimal CDP client over a websocket, per-channel `site()` rules for when a login is done.
+- `src/chatgpt.rs`: ChatGPT (chatgpt.com), logged in. Sentinel requirements token and FNV-1a proof of work; Turnstile/`so` are skipped (enough when logged in). Temporary chats by default (`[gpt] temporary`).
+- `src/gemini.rs`: Gemini (gemini.google.com), as a guest or with a `pask login gemini` session. Pure HTTP with a cookie jar; `StreamGenerate`, renews `__Secure-1PSIDTS` through `RotateCookies`. Temporary chats by default (`[gemini] temporary`).
+- `src/login.rs`: `pask login`/`logout`: a browser (Chrome, Edge, Chromium, ego lite) with pask's own profile, a minimal CDP client over a websocket, per-channel `site()` rules for when a login is done. Sites that sign in with Google (`plain`) log in in a window without the DevTools port first, since Google blocks debuggable browsers.
 - `src/kagi.rs`: Kagi Quick Answer for the first turn, Kagi Assistant for follow-ups.
 
 ## Channels
@@ -31,7 +33,8 @@ Capture a site's API from a real browser:
 - **Secrets.** Logins saved by `pask login` live in `~/.config/pask/sessions/<channel>.json` (mode 600, dir 700); hand-set cookies live in the config file (`[kagi] session`, `[metaso] cookie`), with `PASK_KAGI_SESSION` and the old `~/.config/pask/kagi_session` file as fallbacks. The browser profile in `~/.config/pask/browser` holds the same logins. Keep them out of the repo, logs, argv and test fixtures. For live checks that must not touch the user's config, pass `--config` a scratch file under `/tmp`.
 - **智谱 guest limit.** Guests get a few answers per device id (`chatglm_device_id`), then `chat/stream` returns JSON `您已多次体验过对话, 请登录后继续使用`. Do not rotate device ids to get around it.
 - **秘塔 visitor limit.** Logged-out visitors get only a few answers per `tid` (then `4001 搜索次数超出限制`), and the limit also seems to follow the IP. Spend live runs sparingly: one multi-turn smoke run per change, with `XDG_CONFIG_HOME` pointed at a scratch dir so the user's `metaso_tid` is untouched. Do not rotate `tid`s to get around the limit.
-- **Logged-in channels write to the user's account.** Every Kimi live run adds chats to the user's Kimi history; keep them to one multi-turn smoke run. Never refresh Kimi tokens taken from the user's everyday browser: the refresh hands out a new pair, which can log that browser out. Use only the session `pask login kimi` saved.
+- **Logged-in channels write to the user's account.** Every Kimi live run adds chats to the user's Kimi history; keep them to one multi-turn smoke run. ChatGPT runs in temporary chats by default; with `[gpt] temporary = false` a "记住" question also writes to ChatGPT's memory.
+- **Gemini guests and region error 1060.** Guests get `尚未在你所在的地区推出（1060）` from many proxy/datacenter IPs, and the same IP flips between working and not. A 1060 in a live check is the network, not the parser. Never refresh Kimi tokens taken from the user's everyday browser: the refresh hands out a new pair, which can log that browser out. Use only the session `pask login kimi` saved.
 - **元宝 `ext`.** The server's anti-crawl check wants `ext` in the exact shape the page sends; a trimmed `ext` gets `anti_crawl: verify`. The fingerprint fields `uskey`/`h38`/`h42` may stay empty.
 - **Pinned crates.** `aes 0.8`, `cbc 0.1`, `md-5 0.10`, `sha2 0.10` share the `cipher 0.4` / `digest 0.10` APIs the sign code uses (元宝 and 智谱); bump them together, and only with both `sign_matches_browser` tests still green. `reqwest 0.13` needs the `query` feature for `RequestBuilder::query`.
 

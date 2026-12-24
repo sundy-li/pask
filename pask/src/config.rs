@@ -19,6 +19,8 @@ pub struct Config {
     pub channels: Vec<Channel>,
     pub kagi: KagiConfig,
     pub metaso: MetasoConfig,
+    pub gpt: GptConfig,
+    pub gemini: GeminiConfig,
     pub browser: BrowserConfig,
     pub theme: ThemeConfig,
 }
@@ -71,6 +73,32 @@ pub struct MetasoConfig {
     /// Cookie header for metaso.cn, e.g. a logged-in browser's. Optional: without it pask
     /// uses its own visitor id (`tid`).
     pub cookie: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GptConfig {
+    /// Ask in temporary chats, which stay out of the ChatGPT history and memory. Default: true.
+    pub temporary: bool,
+}
+
+impl Default for GptConfig {
+    fn default() -> Self {
+        Self { temporary: true }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct GeminiConfig {
+    /// Ask in temporary chats, which stay out of the Gemini history. Default: true.
+    pub temporary: bool,
+}
+
+impl Default for GeminiConfig {
+    fn default() -> Self {
+        Self { temporary: true }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -295,13 +323,21 @@ mod tests {
 
             [kagi]
             session = "abc"
+
+            [gpt]
+            temporary = false
+
+            [gemini]
+            temporary = false
             "#,
         )
         .unwrap();
         assert!(c.channels == [Channel::Qq, Channel::Kagi]);
         assert_eq!(c.kagi.session.as_deref(), Some("abc"));
+        assert!(!c.gpt.temporary && !c.gemini.temporary);
         let empty: Config = toml::from_str("").unwrap();
         assert!(empty.channels.is_empty() && empty.kagi.session.is_none());
+        assert!(empty.gpt.temporary && empty.gemini.temporary, "temporary chats by default");
     }
 
     #[test]
