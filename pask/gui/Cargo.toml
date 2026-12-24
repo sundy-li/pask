@@ -1,0 +1,24 @@
+[package]
+name = "pask-gui"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "Cross-platform native desktop GUI for pask built with Native Shell (NSH)"
+license = "MIT OR Apache-2.0"
+
+[dependencies]
+pask-cli = { path = ".." }
+nsh-core = "0.11.0"
+nsh-base = { version = "0.11.0", default-features = false, features = ["highlight"] }
+tokio = { version = "1.55.0", features = ["rt-multi-thread", "sync", "time"] }
+futures-util = "0.3.34"
+env_logger = "0.11"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+nsh-platform-linux = { version = "0.11.0", default-features = false, features = ["svg", "net"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+nsh-platform-macos = { version = "0.11.0", default-features = false, features = ["svg"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+nsh-platform-windows = { version = "0.11.0", default-features = false, features = ["svg", "net"] }
