@@ -95,6 +95,8 @@ On macOS the Alt keys need Option set to send Esc+ (iTerm2: Profiles → Keys; T
 
 In single-column mode the hidden channels keep their conversations; they just miss the questions asked meanwhile.
 
+With `NO_COLOR` set (https://no-color.org) the TUI uses no colors; your questions and the focused column's name are shown in reverse video instead.
+
 ## Logging in
 
 ```bash

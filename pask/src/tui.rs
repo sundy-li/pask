@@ -207,6 +207,9 @@ struct Pane {
     area: Rect,
     /// Set by `draw`: what is on screen, for mouse events.
     view: View,
+    /// False under NO_COLOR, where the terminal gets no colors at all and highlights
+    /// use reverse video instead.
+    color: bool,
 }
 
 /// A pane's text as last drawn: unwrapped lines, and the screen rows they wrap into.
@@ -285,6 +288,7 @@ impl App {
                 height: 0,
                 area: Rect::default(),
                 view: View::default(),
+                color: colors_enabled(),
             })
             .collect();
         Self {
@@ -626,7 +630,11 @@ impl Pane {
             (
                 Style::new().fg(Color::Cyan),
                 BorderType::Thick,
-                Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD),
+                if self.color {
+                    Style::new().fg(Color::Black).bg(Color::Cyan).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+                },
             )
         } else {
             (Style::new().fg(Color::DarkGray), BorderType::Plain, Style::new().fg(Color::Gray))
@@ -732,7 +740,7 @@ impl Pane {
                 }
                 Entry::Turn(t) => t,
             };
-            let q = QUESTION;
+            let q = question_style(self.color);
             for (i, l) in t.question.lines().enumerate() {
                 out.push((format!("{} {l}", if i == 0 { "›" } else { " " }), q));
             }
@@ -766,8 +774,26 @@ impl Pane {
 /// One line of answer markdown: headings in bold, the rest as written.
 /// The user's question: bold cyan on a dark gray band across the column, so it stands
 /// apart from the answer in the terminal's own colors below it. 256-color gray 237 reads
-/// on dark and light themes alike.
-const QUESTION: Style = Style::new().fg(Color::LightCyan).bg(Color::Indexed(237)).add_modifier(Modifier::BOLD);
+/// on dark and light themes alike. Without colors the band is reverse video.
+fn question_style(color: bool) -> Style {
+    if color {
+        Style::new().fg(Color::LightCyan).bg(Color::Indexed(237)).add_modifier(Modifier::BOLD)
+    } else {
+        Style::new().add_modifier(Modifier::BOLD | Modifier::REVERSED)
+    }
+}
+
+/// Whether the terminal gets colors. crossterm drops every color when NO_COLOR is set
+/// (https://no-color.org), but keeps bold, underline and reverse video. Tests always draw
+/// in color, whatever their environment says.
+fn colors_enabled() -> bool {
+    cfg!(test) || !crossterm::style::Colored::ansi_color_disabled()
+}
+
+/// Whether `style` paints a band (its own background) behind the text.
+fn is_band(style: Style) -> bool {
+    style.bg.is_some() || style.add_modifier.contains(Modifier::REVERSED)
+}
 
 fn markdown_line(l: &str) -> (String, Style) {
     let l = l.replace('\t', "    ");
@@ -889,12 +915,17 @@ fn render_row(l: &ViewLine, r: &Row, sel: Option<((usize, usize), (usize, usize)
                 style = style.patch(link);
             }
             if sel.is_some_and(|(s, e)| s <= a && b <= e) {
-                style = style.add_modifier(Modifier::REVERSED);
+                // Selected text flips reverse video, so it shows on a band too.
+                style = if style.add_modifier.contains(Modifier::REVERSED) {
+                    style.remove_modifier(Modifier::REVERSED).add_modifier(Modifier::UNDERLINED)
+                } else {
+                    style.add_modifier(Modifier::REVERSED)
+                };
             }
             Span::styled(l.chars[a..b].iter().collect::<String>(), style)
         })
         .collect();
-    if l.style.bg.is_some() {
+    if is_band(l.style) {
         let used: usize = l.chars[r.start..r.end].iter().map(|c| c.width().unwrap_or(0)).sum();
         spans.push(Span::styled(" ".repeat(width.saturating_sub(used)), l.style));
     }
@@ -1205,6 +1236,21 @@ mod tests {
         }
         assert_eq!(buf[(19, 1)].symbol(), "┃");
         assert_eq!(buf[(1, 3)].symbol(), "回");
+    }
+
+    #[test]
+    fn without_colors_questions_and_the_focused_name_use_reverse_video() {
+        let mut app = App::new(&[Channel::Qq, Channel::Metaso], true, false);
+        app.panes.iter_mut().for_each(|p| p.color = false);
+        app.begin("问题");
+        app.delta(Channel::Qq, "回答");
+        let mut t = Terminal::new(TestBackend::new(40, 10)).unwrap();
+        t.draw(|f| app.draw(f)).unwrap();
+        let buf = t.backend().buffer();
+        let rev = |x: u16, y: u16| buf[(x, y)].modifier.contains(Modifier::REVERSED);
+        assert!(rev(2, 0) && !rev(22, 0), "the focused name only");
+        assert!(rev(1, 1) && rev(18, 1), "the question band spans the column");
+        assert!(!rev(1, 2), "not the answer");
     }
 
     #[test]
