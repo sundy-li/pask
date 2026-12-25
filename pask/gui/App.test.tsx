@@ -117,56 +117,82 @@ test("streams side-by-side answers, supports follow-up and new chat in mock mode
 });
 
 
-test("mobile/android viewport renders compact top bar, channel picker sheet, and horizontal tabs", async () => {
+test("mobile/android viewport renders one top bar with channel tabs and a Settings button", async () => {
   const app = await open(".", { width: 412, height: 915 });
   await app.waitFor("text:发送");
 
   const texts = app.texts();
-  expect(texts).toContain("pask");
   expect(texts).toContain("对比");
+  expect(texts).toContain("设置");
   expect(texts).toContain("一键群发 · 多 AI 对比");
-  expect(texts).toContain("新对话");
-  expect(texts).toContain("历史");
-  expect(texts).toContain("账号");
+  // The old first banner row is gone.
+  expect(texts).not.toContain("pask");
+  expect(texts.some((t) => t.includes("个渠道"))).toBe(false);
+  expect(texts).not.toContain("新对话");
+  expect(texts.some((t) => t.startsWith("群发目标"))).toBe(false);
 
-  // Open channel multi-select sheet
-  await app.press("id:mobile-channel-picker-btn");
-  await app.waitFor("完成");
-  const pickerTexts = app.texts();
+  // Open the unified Settings sheet
+  await app.press("id:mobile-settings-btn");
+  await app.waitFor("id:mobile-settings-done");
+  const sheet = app.texts();
+  expect(sheet.some((t) => t.startsWith("渠道配置"))).toBe(true);
+  expect(sheet).toContain("主题");
+  expect(sheet).toContain("自动");
+  expect(sheet).toContain("浅色");
+  expect(sheet).toContain("深色");
+  expect(sheet).toContain("对话与账号");
+  expect(sheet).toContain("新对话");
+  expect(sheet).toContain("账号状态");
   for (const label of ALL_CHANNELS) {
-    expect(pickerTexts.some((t) => t === label || t === `✓ ${label}`)).toBe(true);
+    expect(sheet.some((t) => t === label || t === `✓ ${label}`)).toBe(true);
   }
-  await app.press("text:完成");
-  await app.waitFor("text:完成", { state: "gone" });
 
-  // Open and close login sheet
-  await app.press("text:账号");
-  await app.waitFor("渠道账号与登录状态");
-  await app.press("text:关闭");
-  await app.waitFor("渠道账号与登录状态", { state: "gone" });
+  // Theme segmented buttons
+  await app.press("text:深色");
+  await app.waitUntil(() => {
+    const c = app.spanStyle("text:深色").color.toLowerCase();
+    return c.startsWith("#93c5fd");
+  });
+  await app.press("text:浅色");
+  await app.waitUntil(() => {
+    const c = app.spanStyle("text:浅色").color.toLowerCase();
+    return c.startsWith("#1d4ed8");
+  });
+
+  // Close via 完成, reopen, and close by tapping Settings again
+  await app.press("id:mobile-settings-done");
+  await app.waitFor("id:mobile-settings-done", { state: "gone" });
+  await app.press("id:mobile-settings-btn");
+  await app.waitFor("id:mobile-settings-done");
+  await app.press("id:mobile-settings-btn");
+  await app.waitFor("id:mobile-settings-done", { state: "gone" });
 });
 
-test("mobile/android viewport streams answers, switches channel tabs, and supports compare view", async () => {
-  const app = await open(".", { width: 412, height: 915 });
-  await app.waitFor("text:发送");
-
-  // Pin to 元宝, 秘塔, 智谱 via the mobile channel picker sheet
-  await app.press("id:mobile-channel-picker-btn");
-  await app.waitFor("完成");
-  for (const label of PINNED_CHANNELS) {
+async function pinMobileChannels(app: App, wanted: string[]) {
+  await app.press("id:mobile-settings-btn");
+  await app.waitFor("id:mobile-settings-done");
+  for (const label of wanted) {
     if (!app.texts().includes(`✓ ${label}`)) {
       await app.press(`text:${label} >> nth=0`);
       await app.waitUntil(() => app.texts().includes(`✓ ${label}`));
     }
   }
   for (const label of ALL_CHANNELS) {
-    if (!PINNED_CHANNELS.includes(label) && app.texts().includes(`✓ ${label}`)) {
+    if (!wanted.includes(label) && app.texts().includes(`✓ ${label}`)) {
       await app.press(`text:✓ ${label}`);
       await app.waitUntil(() => !app.texts().includes(`✓ ${label}`));
     }
   }
-  await app.press("text:完成");
-  await app.waitFor("text:完成", { state: "gone" });
+  await app.press("id:mobile-settings-done");
+  await app.waitFor("id:mobile-settings-done", { state: "gone" });
+}
+
+test("mobile/android viewport streams answers, switches channel tabs, and supports compare view", async () => {
+  const app = await open(".", { width: 412, height: 915 });
+  await app.waitFor("text:发送");
+
+  // Pin to 元宝, 秘塔, 智谱 via the Settings sheet
+  await pinMobileChannels(app, PINNED_CHANNELS);
 
   // Ask a question in mock mode
   await app.type("id:question-input", "Rust quickselect");
@@ -191,7 +217,17 @@ test("mobile/android viewport streams answers, switches channel tabs, and suppor
   await app.waitFor("秘塔 · 搜索综合", { timeout: 5000 });
   await app.waitFor("智谱清言 · 解析", { timeout: 5000 });
 
-  // New Chat resets back to empty state
+  // History shows the question inside Settings; tapping it fills the input
+  await app.press("id:mobile-settings-btn");
+  await app.waitFor("id:mobile-settings-done");
+  await app.waitUntil(() => app.texts().some((t) => t.startsWith("历史记录")));
+  await app.press("id:mobile-history-item");
+  await app.waitFor("id:mobile-settings-done", { state: "gone" });
+
+  // New Chat from Settings resets back to empty state and closes the sheet
+  await app.press("id:mobile-settings-btn");
+  await app.waitFor("id:mobile-settings-done");
   await app.press("text:新对话");
+  await app.waitFor("id:mobile-settings-done", { state: "gone" });
   await app.waitFor("一键群发 · 多 AI 对比", { timeout: 5000 });
 });

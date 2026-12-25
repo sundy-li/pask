@@ -59,9 +59,9 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
     let focused_channel = p.focused_channel;
     let active_tab = p.active_tab;
     let theme_mode = p.theme_mode;
-    let show_channel_picker = p.show_channel_picker;
-    let show_login_panel = p.show_login_panel;
-    let show_history_panel = p.show_history_panel;
+    // The channel picker signal now drives the unified Settings sheet.
+    let show_settings = p.show_channel_picker;
+    let _ = (p.show_login_panel, p.show_history_panel);
     let input_text = p.input_text;
     let history = p.history;
     let answering = p.answering;
@@ -72,7 +72,7 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
     let backend_stored = p.backend_stored;
     let submit_for_input = p.submit_question.clone();
     let submit_for_btn = p.submit_question.clone();
-    let do_reset = p.do_reset.clone();
+    let do_reset_settings = p.do_reset.clone();
 
     let is_android = cfg!(target_os = "android") || os() == Os::Android;
 
@@ -87,445 +87,28 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                 .h(move || safe_area().top)
                 .bg(move || pal().surface),
         )
-        // === COMPACT MOBILE TOP BAR ===
+        // === SINGLE COMPACT TOP BAR: channel tabs (scrollable) + Settings ===
         .child(
             view()
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .gap(px(6.0))
-                .px(px(12.0))
-                .py(px(8.0))
                 .border_b_1()
                 .border_color(move || pal().border)
                 .bg(move || pal().surface)
-                // Left: Brand + Channel Selector Pill
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            text("pask")
-                                .text_size(px(17.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(move || pal().text_primary),
-                        )
-                        .child(
-                            view()
-                                .test_id("mobile-channel-picker-btn")
-                                .flex_row()
-                                .items_center()
-                                .gap(px(5.0))
-                                .px(px(10.0))
-                                .py(px(6.0))
-                                .rounded(px(999.0))
-                                .border_1()
-                                .border_color(move || {
-                                    if show_channel_picker.get() {
-                                        pal().accent
-                                    } else {
-                                        pal().accent_border
-                                    }
-                                })
-                                .bg(move || pal().accent_soft)
-                                .cursor_pointer()
-                                .on_press(move || {
-                                    let next = !show_channel_picker.get();
-                                    show_channel_picker.set(next);
-                                    if next {
-                                        show_history_panel.set(false);
-                                        show_login_panel.set(false);
-                                    }
-                                })
-                                .child(
-                                    text(move || {
-                                        let n = selected_channels.get().len();
-                                        if show_channel_picker.get() {
-                                            format!("{n} 个渠道 ▴")
-                                        } else {
-                                            format!("{n} 个渠道 ▾")
-                                        }
-                                    })
-                                    .text_size(px(12.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || pal().accent_text),
-                                ),
-                        ),
-                )
-                // Right: Compact touch-friendly utility actions
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(4.0))
-                        .child(mobile_icon_btn(
-                            move || "新对话".to_string(),
-                            move || false,
-                            move || do_reset(),
-                        ))
-                        .child(mobile_icon_btn(
-                            move || {
-                                let n = history.get().len();
-                                if n == 0 {
-                                    "历史".to_string()
-                                } else {
-                                    format!("历史({n})")
-                                }
-                            },
-                            move || show_history_panel.get(),
-                            move || {
-                                let next = !show_history_panel.get();
-                                show_history_panel.set(next);
-                                if next {
-                                    show_channel_picker.set(false);
-                                    show_login_panel.set(false);
-                                }
-                            },
-                        ))
-                        .child(mobile_icon_btn(
-                            move || "账号".to_string(),
-                            move || show_login_panel.get(),
-                            move || {
-                                let next = !show_login_panel.get();
-                                show_login_panel.set(next);
-                                if next {
-                                    show_channel_picker.set(false);
-                                    show_history_panel.set(false);
-                                    backend_stored.with(|b| b.send(BackendCmd::RefreshLogin));
-                                }
-                            },
-                        ))
-                        .child(mobile_icon_btn(
-                            move || mobile_theme_label(theme_mode.get()).to_string(),
-                            move || false,
-                            move || {
-                                let next = theme_mode.get().next();
-                                theme_mode.set(next);
-                                let appearance = match next {
-                                    ThemeMode::System => Appearance::System,
-                                    ThemeMode::Light => Appearance::Light,
-                                    ThemeMode::Dark => Appearance::Dark,
-                                };
-                                set_color_scheme(appearance);
-                            },
-                        )),
-                ),
-        )
-        // === COLLAPSIBLE CHANNEL MULTI-SELECT SHEET ===
-        .child(when(
-            move || show_channel_picker.get(),
-            move || {
-                view()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .px(px(14.0))
-                    .py(px(12.0))
-                    .border_b_1()
-                    .border_color(move || pal().border)
-                    .bg(move || pal().surface_subtle)
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                text(move || {
-                                    format!(
-                                        "选择提问渠道（已选 {} 个，同时群发）",
-                                        selected_channels.get().len()
-                                    )
-                                })
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(move || pal().text_primary),
-                            )
-                            .child(mobile_icon_btn(
-                                move || "完成".to_string(),
-                                move || true,
-                                move || show_channel_picker.set(false),
-                            )),
-                    )
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(8.0))
-                            .children(Channel::ALL.iter().copied().map(move |ch| {
-                                let is_sel = move || selected_channels.get().contains(&ch);
-                                let login_st = move || {
-                                    columns
-                                        .get()
-                                        .get(&ch)
-                                        .map(|c| c.login_state)
-                                        .unwrap_or(LoginState::Guest)
-                                };
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .px(px(12.0))
-                                    .py(px(8.0))
-                                    .rounded(px(10.0))
-                                    .border_1()
-                                    .border_color(move || {
-                                        if is_sel() {
-                                            pal().accent_border
-                                        } else {
-                                            pal().border
-                                        }
-                                    })
-                                    .bg(move || {
-                                        if is_sel() {
-                                            pal().accent_soft
-                                        } else {
-                                            pal().surface
-                                        }
-                                    })
-                                    .cursor_pointer()
-                                    .on_press(move || {
-                                        let next = toggle_channel(&selected_channels.get(), ch);
-                                        selected_channels.set(next.clone());
-                                        if !next.contains(&focused_channel.get())
-                                            && let Some(&first) = next.first()
-                                        {
-                                            focused_channel.set(first);
-                                            if matches!(active_tab.get(), MobileTab::Channel(_)) {
-                                                active_tab.set(MobileTab::Channel(first));
-                                            }
-                                        }
-                                    })
-                                    .child(
-                                        view()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .rounded(px(999.0))
-                                            .bg(move || pal().login_dot(login_st())),
-                                    )
-                                    .child(
-                                        text(move || {
-                                            if is_sel() {
-                                                format!("✓ {}", ch.label())
-                                            } else {
-                                                ch.label().to_string()
-                                            }
-                                        })
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || {
-                                            if is_sel() {
-                                                pal().accent_text
-                                            } else {
-                                                pal().text_secondary
-                                            }
-                                        }),
-                                    )
-                            })),
-                    )
-            },
-        ))
-        // === COLLAPSIBLE LOGIN STATUS SHEET ===
-        .child(when(
-            move || show_login_panel.get(),
-            move || {
-                view()
-                    .flex_col()
-                    .gap(px(10.0))
-                    .px(px(14.0))
-                    .py(px(12.0))
-                    .border_b_1()
-                    .border_color(move || pal().border)
-                    .bg(move || pal().surface_subtle)
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                text("渠道账号与登录状态")
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || pal().text_primary),
-                            )
-                            .child(mobile_icon_btn(
-                                move || "关闭".to_string(),
-                                move || false,
-                                move || show_login_panel.set(false),
-                            )),
-                    )
-                    .child(when(
-                        move || is_android,
-                        move || {
-                            text("提示：元宝、秘塔、智谱、Kimi 可免登录直接使用；其他渠道需已导入登录态。")
-                                .text_size(px(11.5))
-                                .text_color(move || pal().text_muted)
-                        },
-                    ))
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(8.0))
-                            .children(Channel::ALL.iter().copied().map(move |ch| {
-                                let state_fn = move || {
-                                    columns
-                                        .get()
-                                        .get(&ch)
-                                        .map(|c| c.login_state)
-                                        .unwrap_or(LoginState::Guest)
-                                };
-                                let is_logging_in = move || logging_in_channel.get() == Some(ch);
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(6.0))
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .rounded(px(8.0))
-                                    .border_1()
-                                    .border_color(move || pal().border)
-                                    .bg(move || pal().surface)
-                                    .child(
-                                        view()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
-                                            .rounded(px(999.0))
-                                            .bg(move || pal().login_dot(state_fn())),
-                                    )
-                                    .child(
-                                        text(ch.label())
-                                            .text_size(px(12.5))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(move || pal().text_primary),
-                                    )
-                                    .child(
-                                        text(move || {
-                                            if is_logging_in() {
-                                                "登录中…"
-                                            } else {
-                                                login_state_label(state_fn())
-                                            }
-                                        })
-                                        .text_size(px(11.0))
-                                        .text_color(move || pal().text_muted),
-                                    )
-                                    .child(when(
-                                        move || !is_android && ch.requires_login(),
-                                        move || {
-                                            view()
-                                                .px(px(7.0))
-                                                .py(px(2.0))
-                                                .rounded(px(5.0))
-                                                .bg(move || pal().accent_soft)
-                                                .cursor_pointer()
-                                                .on_press(move || {
-                                                    backend_stored
-                                                        .with(|b| b.send(BackendCmd::Login(ch)));
-                                                })
-                                                .child(
-                                                    text("登录")
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::MEDIUM)
-                                                        .text_color(move || pal().accent_text),
-                                                )
-                                        },
-                                    ))
-                            })),
-                    )
-            },
-        ))
-        // === COLLAPSIBLE HISTORY DRAWER ===
-        .child(when(
-            move || show_history_panel.get(),
-            move || {
-                view()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .px(px(14.0))
-                    .py(px(12.0))
-                    .border_b_1()
-                    .border_color(move || pal().border)
-                    .bg(move || pal().surface_subtle)
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                text("最近提问（点击填入）")
-                                    .text_size(px(13.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(move || pal().text_primary),
-                            )
-                            .child(mobile_icon_btn(
-                                move || "关闭".to_string(),
-                                move || false,
-                                move || show_history_panel.set(false),
-                            )),
-                    )
-                    .child(when(
-                        move || history.get().is_empty(),
-                        move || {
-                            text("暂无提问记录")
-                                .text_size(px(12.0))
-                                .text_color(move || pal().text_muted)
-                        },
-                    ))
-                    .child(
-                        view()
-                            .flex_row()
-                            .flex_wrap()
-                            .gap(px(6.0))
-                            .child(each(
-                                move || {
-                                    history
-                                        .get()
-                                        .into_iter()
-                                        .rev()
-                                        .take(10)
-                                        .enumerate()
-                                        .collect::<Vec<_>>()
-                                },
-                                |(idx, _)| *idx,
-                                move |item, _| {
-                                    view()
-                                        .px(px(10.0))
-                                        .py(px(6.0))
-                                        .rounded(px(999.0))
-                                        .border_1()
-                                        .border_color(move || pal().border)
-                                        .bg(move || pal().surface)
-                                        .cursor_pointer()
-                                        .on_press(move || {
-                                            input_text.set(item.get().1);
-                                            show_history_panel.set(false);
-                                        })
-                                        .child(
-                                            text(move || item.get().1)
-                                                .text_size(px(12.0))
-                                                .text_color(move || pal().text_primary),
-                                        )
-                                },
-                            )),
-                    )
-            },
-        ))
-        // === HORIZONTAL CHANNEL ANSWER TABS (群问-inspired switcher) ===
-        .child(
-            view()
-                .border_b_1()
-                .border_color(move || pal().border)
-                .bg(move || pal().surface)
+                // Left: horizontally scrollable channel switcher pills
                 .child(
                     scroll()
                         .horizontal()
-                                                .child(
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(
                             view()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
-                                .px(px(12.0))
-                                .py(px(8.0))
+                                .gap(px(5.0))
+                                .pl(px(8.0))
+                                .pr(px(6.0))
+                                .py(px(5.0))
                                 // First tab: Compare / Overview all selected channels
                                 .child({
                                     let is_compare = move || active_tab.get() == MobileTab::Compare;
@@ -533,9 +116,9 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                         .test_id("mobile-tab-compare")
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(5.0))
-                                        .px(px(12.0))
-                                        .py(px(7.0))
+                                        .gap(px(4.0))
+                                        .px(px(9.0))
+                                        .py(px(4.0))
                                         .rounded(px(999.0))
                                         .border_1()
                                         .border_color(move || {
@@ -558,7 +141,7 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                         })
                                         .child(
                                             text("对比")
-                                                .text_size(px(12.5))
+                                                .text_size(px(12.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(move || {
                                                     if is_compare() {
@@ -589,9 +172,9 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                         view()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(6.0))
-                                            .px(px(12.0))
-                                            .py(px(7.0))
+                                            .gap(px(5.0))
+                                            .px(px(9.0))
+                                            .py(px(4.0))
                                             .rounded(px(999.0))
                                             .border_1()
                                             .border_color(move || {
@@ -616,8 +199,8 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                             // Live answer status dot
                                             .child(
                                                 view()
-                                                    .w(px(6.5))
-                                                    .h(px(6.5))
+                                                    .w(px(6.0))
+                                                    .h(px(6.0))
                                                     .rounded(px(999.0))
                                                     .bg(move || {
                                                         let c = col_st();
@@ -634,7 +217,7 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                             )
                                             .child(
                                                 text(ch.label())
-                                                    .text_size(px(12.5))
+                                                    .text_size(px(12.0))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(move || {
                                                         if is_active() {
@@ -674,8 +257,442 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                     },
                                 )),
                         ),
+                )
+                // Right: pinned Settings button, separated by a hairline
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .flex_shrink_0()
+                        .pl(px(6.0))
+                        .pr(px(8.0))
+                        .py(px(4.0))
+                        .border_l_1()
+                        .border_color(move || pal().border_subtle)
+                        .child(
+                            view()
+                                .test_id("mobile-settings-btn")
+                                .flex_row()
+                                .items_center()
+                                .justify_center()
+                                .gap(px(4.0))
+                                .h(px(32.0))
+                                .min_w(px(44.0))
+                                .px(px(9.0))
+                                .rounded(px(8.0))
+                                .border_1()
+                                .border_color(move || {
+                                    if show_settings.get() {
+                                        pal().accent_border
+                                    } else {
+                                        pal().border_subtle
+                                    }
+                                })
+                                .bg(move || {
+                                    if show_settings.get() {
+                                        pal().accent_soft
+                                    } else {
+                                        pal().surface_subtle
+                                    }
+                                })
+                                .cursor_pointer()
+                                .on_press(move || {
+                                    let next = !show_settings.get();
+                                    show_settings.set(next);
+                                    if next {
+                                        backend_stored.with(|b| b.send(BackendCmd::RefreshLogin));
+                                    }
+                                })
+                                .child(
+                                    text("⚙")
+                                        .text_size(px(13.0))
+                                        .text_color(move || {
+                                            if show_settings.get() {
+                                                pal().accent_text
+                                            } else {
+                                                pal().text_secondary
+                                            }
+                                        }),
+                                )
+                                .child(
+                                    text("设置")
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || {
+                                            if show_settings.get() {
+                                                pal().accent_text
+                                            } else {
+                                                pal().text_secondary
+                                            }
+                                        }),
+                                ),
+                        ),
                 ),
         )
+        // === UNIFIED SETTINGS SHEET ===
+        .child(when(
+            move || show_settings.get(),
+            {
+            let do_reset_settings = do_reset_settings.clone();
+            move || {
+                let do_reset_settings = do_reset_settings.clone();
+                view()
+                    .flex_col()
+                    .border_b_1()
+                    .border_color(move || pal().border)
+                    .bg(move || pal().surface_subtle)
+                    .child(
+                        scroll()
+                            .max_h(move || {
+                                let h = window().height.0;
+                                px(if h > 0.0 { (h * 0.66).max(320.0) } else { 600.0 })
+                            })
+                            .child(
+                                view()
+                                    .flex_col()
+                                    .gap(px(8.0))
+                                    .px(px(10.0))
+                                    .py(px(8.0))
+                                    // Header
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .child(
+                                                text("设置")
+                                                    .text_size(px(14.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(move || pal().text_primary),
+                                            )
+                                            .child(
+                                                view()
+                                                    .test_id("mobile-settings-done")
+                                                    .px(px(10.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(7.0))
+                                                    .border_1()
+                                                    .border_color(move || pal().accent_border)
+                                                    .bg(move || pal().accent_soft)
+                                                    .cursor_pointer()
+                                                    .on_press(move || show_settings.set(false))
+                                                    .child(
+                                                        text("完成")
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(move || pal().accent_text),
+                                                    ),
+                                            ),
+                                    )
+                                    // --- 渠道配置 ---
+                                    .child(settings_section_title(move || {
+                                        format!(
+                                            "渠道配置（已选 {} 个，同时群发）",
+                                            selected_channels.get().len()
+                                        )
+                                    }))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .children(Channel::ALL.iter().copied().map(move |ch| {
+                                                let is_sel = move || selected_channels.get().contains(&ch);
+                                                let login_st = move || {
+                                                    columns
+                                                        .get()
+                                                        .get(&ch)
+                                                        .map(|c| c.login_state)
+                                                        .unwrap_or(LoginState::Guest)
+                                                };
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .px(px(9.0))
+                                                    .py(px(6.0))
+                                                    .rounded(px(8.0))
+                                                    .border_1()
+                                                    .border_color(move || {
+                                                        if is_sel() {
+                                                            pal().accent_border
+                                                        } else {
+                                                            pal().border
+                                                        }
+                                                    })
+                                                    .bg(move || {
+                                                        if is_sel() {
+                                                            pal().accent_soft
+                                                        } else {
+                                                            pal().surface
+                                                        }
+                                                    })
+                                                    .cursor_pointer()
+                                                    .on_press(move || {
+                                                        let next = toggle_channel(&selected_channels.get(), ch);
+                                                        selected_channels.set(next.clone());
+                                                        if !next.contains(&focused_channel.get())
+                                                            && let Some(&first) = next.first()
+                                                        {
+                                                            focused_channel.set(first);
+                                                            if matches!(active_tab.get(), MobileTab::Channel(_)) {
+                                                                active_tab.set(MobileTab::Channel(first));
+                                                            }
+                                                        }
+                                                    })
+                                                    .child(
+                                                        view()
+                                                            .w(px(6.5))
+                                                            .h(px(6.5))
+                                                            .rounded(px(999.0))
+                                                            .bg(move || pal().login_dot(login_st())),
+                                                    )
+                                                    .child(
+                                                        text(move || {
+                                                            if is_sel() {
+                                                                format!("✓ {}", ch.label())
+                                                            } else {
+                                                                ch.label().to_string()
+                                                            }
+                                                        })
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || {
+                                                            if is_sel() {
+                                                                pal().accent_text
+                                                            } else {
+                                                                pal().text_secondary
+                                                            }
+                                                        }),
+                                                    )
+                                            })),
+                                    )
+                                    // --- 主题 ---
+                                    .child(settings_section_title(|| "主题".to_string()))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .gap(px(3.0))
+                                            .p(px(3.0))
+                                            .rounded(px(9.0))
+                                            .bg(move || pal().surface_recessed)
+                                            .children(
+                                                [ThemeMode::System, ThemeMode::Light, ThemeMode::Dark]
+                                                    .into_iter()
+                                                    .map(move |mode| {
+                                                        let is_active = move || theme_mode.get() == mode;
+                                                        view()
+                                                            .flex_1()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .py(px(6.0))
+                                                            .rounded(px(7.0))
+                                                            .border_1()
+                                                            .border_color(move || {
+                                                                if is_active() {
+                                                                    pal().accent_border
+                                                                } else {
+                                                                    pal().surface_recessed
+                                                                }
+                                                            })
+                                                            .bg(move || {
+                                                                if is_active() {
+                                                                    pal().surface
+                                                                } else {
+                                                                    pal().surface_recessed
+                                                                }
+                                                            })
+                                                            .cursor_pointer()
+                                                            .on_press(move || {
+                                                                theme_mode.set(mode);
+                                                                set_color_scheme(match mode {
+                                                                    ThemeMode::System => Appearance::System,
+                                                                    ThemeMode::Light => Appearance::Light,
+                                                                    ThemeMode::Dark => Appearance::Dark,
+                                                                });
+                                                            })
+                                                            .child(
+                                                                text(mobile_theme_label(mode))
+                                                                    .text_size(px(12.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(move || {
+                                                                        if is_active() {
+                                                                            pal().accent_text
+                                                                        } else {
+                                                                            pal().text_secondary
+                                                                        }
+                                                                    }),
+                                                            )
+                                                    }),
+                                            ),
+                                    )
+                                    // --- 对话与账号 ---
+                                    .child(settings_section_title(|| "对话与账号".to_string()))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .items_center()
+                                            .justify_between()
+                                            .px(px(10.0))
+                                            .py(px(8.0))
+                                            .rounded(px(8.0))
+                                            .border_1()
+                                            .border_color(move || pal().border)
+                                            .bg(move || pal().surface)
+                                            .cursor_pointer()
+                                            .on_press(move || {
+                                                do_reset_settings();
+                                                show_settings.set(false);
+                                            })
+                                            .child(
+                                                text("新对话")
+                                                    .text_size(px(13.0))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || pal().accent_text),
+                                            )
+                                            .child(
+                                                text("清空当前回答，开始新的提问")
+                                                    .text_size(px(11.5))
+                                                    .text_color(move || pal().text_muted),
+                                            ),
+                                    )
+                                    // History (only when non-empty)
+                                    .child(when(
+                                        move || !history.get().is_empty(),
+                                        move || {
+                                            view()
+                                                .flex_col()
+                                                .gap(px(5.0))
+                                                .child(settings_section_title(move || {
+                                                    format!("历史记录（{}）", history.get().len())
+                                                }))
+                                                .child(
+                                                    view()
+                                                        .flex_col()
+                                                        .rounded(px(8.0))
+                                                        .border_1()
+                                                        .border_color(move || pal().border)
+                                                        .bg(move || pal().surface)
+                                                        .overflow_hidden()
+                                                        .child(each(
+                                                            move || {
+                                                                history
+                                                                    .get()
+                                                                    .into_iter()
+                                                                    .rev()
+                                                                    .take(8)
+                                                                    .enumerate()
+                                                                    .collect::<Vec<_>>()
+                                                            },
+                                                            |(idx, _)| *idx,
+                                                            move |item, _| {
+                                                                view()
+                                                                    .test_id("mobile-history-item")
+                                                                    .px(px(10.0))
+                                                                    .py(px(7.0))
+                                                                    .border_b_1()
+                                                                    .border_color(move || pal().border_subtle)
+                                                                    .cursor_pointer()
+                                                                    .on_press(move || {
+                                                                        input_text.set(item.get().1);
+                                                                        show_settings.set(false);
+                                                                    })
+                                                                    .child(
+                                                                        text(move || item.get().1)
+                                                                            .text_size(px(12.5))
+                                                                            .text_color(move || pal().text_primary),
+                                                                    )
+                                                            },
+                                                        )),
+                                                )
+                                        },
+                                    ))
+                                    // Account status
+                                    .child(settings_section_title(|| "账号状态".to_string()))
+                                    .child(when(
+                                        move || is_android,
+                                        move || {
+                                            text("元宝、秘塔、智谱、Kimi 可免登录直接使用；其他渠道需已导入登录态。")
+                                                .text_size(px(11.0))
+                                                .text_color(move || pal().text_muted)
+                                        },
+                                    ))
+                                    .child(
+                                        view()
+                                            .flex_row()
+                                            .flex_wrap()
+                                            .gap(px(6.0))
+                                            .children(Channel::ALL.iter().copied().map(move |ch| {
+                                                let state_fn = move || {
+                                                    columns
+                                                        .get()
+                                                        .get(&ch)
+                                                        .map(|c| c.login_state)
+                                                        .unwrap_or(LoginState::Guest)
+                                                };
+                                                let is_logging_in = move || logging_in_channel.get() == Some(ch);
+                                                view()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(7.0))
+                                                    .border_1()
+                                                    .border_color(move || pal().border)
+                                                    .bg(move || pal().surface)
+                                                    .child(
+                                                        view()
+                                                            .w(px(6.5))
+                                                            .h(px(6.5))
+                                                            .rounded(px(999.0))
+                                                            .bg(move || pal().login_dot(state_fn())),
+                                                    )
+                                                    .child(
+                                                        text(ch.label())
+                                                            .text_size(px(12.0))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(move || pal().text_primary),
+                                                    )
+                                                    .child(
+                                                        text(move || {
+                                                            if is_logging_in() {
+                                                                "登录中…"
+                                                            } else {
+                                                                login_state_label(state_fn())
+                                                            }
+                                                        })
+                                                        .text_size(px(10.5))
+                                                        .text_color(move || pal().text_muted),
+                                                    )
+                                                    .child(when(
+                                                        move || !is_android && ch.requires_login(),
+                                                        move || {
+                                                            view()
+                                                                .px(px(6.0))
+                                                                .py(px(2.0))
+                                                                .rounded(px(5.0))
+                                                                .bg(move || pal().accent_soft)
+                                                                .cursor_pointer()
+                                                                .on_press(move || {
+                                                                    backend_stored
+                                                                        .with(|b| b.send(BackendCmd::Login(ch)));
+                                                                })
+                                                                .child(
+                                                                    text("登录")
+                                                                        .text_size(px(11.0))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(move || pal().accent_text),
+                                                                )
+                                                        },
+                                                    ))
+                                            })),
+                                    ),
+                            ),
+                    )
+            }},
+        ))
+
         // === FULL-WIDTH MOBILE READING AREA ===
         .child(
             view()
@@ -694,7 +711,7 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                             selected_channels,
                             columns,
                             input_text,
-                            show_channel_picker,
+                            show_settings,
                         )
                     },
                 ))
@@ -777,10 +794,10 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
         .child(
             view()
                 .flex_col()
-                .gap(px(6.0))
-                .px(px(12.0))
-                .pt(px(9.0))
-                .pb(px(10.0))
+                
+                .px(px(8.0))
+                .pt(px(6.0))
+                .pb(px(6.0))
                 .border_t_1()
                 .border_color(move || pal().border)
                 .bg(move || pal().surface)
@@ -792,7 +809,7 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                         .child(
                             view()
                                 .flex_1()
-                                .rounded(px(22.0))
+                                .rounded(px(19.0))
                                 .border_1()
                                 .border_color(move || {
                                     if answering.get() {
@@ -802,19 +819,19 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                     }
                                 })
                                 .bg(move || pal().surface_subtle)
-                                .px(px(14.0))
-                                .py(px(7.0))
+                                .px(px(12.0))
+                                .py(px(5.0))
                                 .child(
                                     input()
                                         .test_id("question-input")
                                         .flex_1()
-                                        .min_h(px(28.0))
+                                        .min_h(px(24.0))
                                         .max_h(px(100.0))
                                         .multiline(true)
                                         .submit_behavior(SubmitBehavior::Submit)
                                         .value(input_text)
                                         .placeholder("输入问题，同时发送到所有已选 AI…")
-                                        .text_size(px(14.5))
+                                        .text_size(px(14.0))
                                         .text_color(move || pal().text_primary)
                                         .on_change(move |val: &str| {
                                             input_text.set(val.to_string());
@@ -827,9 +844,9 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                         .child(
                             view()
                                 .test_id("mobile-send-btn")
-                                .h(px(44.0))
-                                .px(px(18.0))
-                                .rounded(px(22.0))
+                                .h(px(38.0))
+                                .px(px(16.0))
+                                .rounded(px(19.0))
                                 .items_center()
                                 .justify_center()
                                 .bg(move || {
@@ -851,35 +868,12 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                     text(move || {
                                         if answering.get() { "停止" } else { "发送" }
                                     })
-                                    .text_size(px(14.0))
+                                    .text_size(px(13.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(white()),
                                 ),
                         ),
                 )
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .px(px(4.0))
-                        .child(
-                            text(move || {
-                                if answering.get() {
-                                    "多渠道流式回答中，可随时切换上方标签查看".to_string()
-                                } else {
-                                    let names: Vec<&str> = selected_channels
-                                        .get()
-                                        .into_iter()
-                                        .map(|c| c.label())
-                                        .collect();
-                                    format!("群发目标：{}", names.join(" · "))
-                                }
-                            })
-                            .text_size(px(11.0))
-                            .text_color(move || pal().text_muted),
-                        ),
-                ),
         )
         // Bottom safe-area + software keyboard spacer
         .child(
@@ -911,16 +905,16 @@ fn mobile_empty_state(
     scroll().flex_1().min_h(px(0.0)).child(
         view()
             .flex_col()
-            .gap(px(16.0))
-            .px(px(16.0))
-            .py(px(24.0))
+            .gap(px(8.0))
+            .px(px(8.0))
+            .py(px(8.0))
             // Hero welcome card
             .child(
                 view()
                     .flex_col()
-                    .gap(px(10.0))
-                    .p(px(18.0))
-                    .rounded(px(16.0))
+                    .gap(px(7.0))
+                    .p(px(12.0))
+                    .rounded(px(10.0))
                     .border_1()
                     .border_color(move || pal().border)
                     .bg(move || pal().surface)
@@ -945,7 +939,7 @@ fn mobile_empty_state(
                     )
                     .child(
                         text("一次提问，同时对比多个 AI 回答")
-                            .text_size(px(18.0))
+                            .text_size(px(16.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(move || pal().text_primary),
                     )
@@ -1028,9 +1022,9 @@ fn mobile_empty_state(
                     )
                     .children(quick_prompts.into_iter().map(move |prompt| {
                         view()
-                            .px(px(14.0))
-                            .py(px(11.0))
-                            .rounded(px(12.0))
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .rounded(px(8.0))
                             .border_1()
                             .border_color(move || pal().border)
                             .bg(move || pal().surface)
@@ -1075,9 +1069,9 @@ fn mobile_single_channel_view(
     scroll().flex_1().min_h(px(0.0)).child(
         view()
             .flex_col()
-            .gap(px(14.0))
-            .px(px(14.0))
-            .py(px(14.0))
+            .gap(px(8.0))
+            .px(px(8.0))
+            .py(px(8.0))
             .child(each(
                 move || col_state().turns,
                 |t| t.id,
@@ -1087,7 +1081,7 @@ fn mobile_single_channel_view(
                     let is_copied = move || copied_channel.get() == Some(current_ch());
                     view()
                         .flex_col()
-                        .gap(px(10.0))
+                        .gap(px(6.0))
                         // Right-aligned user question bubble (群问-inspired)
                         .child(
                             view()
@@ -1096,9 +1090,9 @@ fn mobile_single_channel_view(
                                 .child(
                                     view()
                                         .max_w(percentage(0.88))
-                                        .px(px(14.0))
-                                        .py(px(10.0))
-                                        .rounded(px(16.0))
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .rounded(px(12.0))
                                         .border_1()
                                         .border_color(move || pal().accent_border)
                                         .bg(move || pal().accent_soft)
@@ -1110,7 +1104,7 @@ fn mobile_single_channel_view(
                                                     )))
                                                 })
                                                 .links(TextViewLinks::Open)
-                                                .text_size(px(14.0))
+                                                .text_size(px(12.5))
                                                 .text_color(move || pal().text_primary),
                                         ),
                                 ),
@@ -1119,8 +1113,8 @@ fn mobile_single_channel_view(
                         .child(
                             view()
                                 .flex_col()
-                                .gap(px(10.0))
-                                .rounded(px(14.0))
+                                .gap(px(6.0))
+                                .rounded(px(8.0))
                                 .border_1()
                                 .border_color(move || pal().border)
                                 .bg(move || pal().surface)
@@ -1131,8 +1125,8 @@ fn mobile_single_channel_view(
                                         .flex_row()
                                         .items_center()
                                         .justify_between()
-                                        .px(px(14.0))
-                                        .py(px(9.0))
+                                        .px(px(10.0))
+                                        .py(px(6.0))
                                         .border_b_1()
                                         .border_color(move || pal().border_subtle)
                                         .bg(move || pal().surface_subtle)
@@ -1183,8 +1177,8 @@ fn mobile_single_channel_view(
                                         )
                                         .child(
                                             view()
-                                                .px(px(9.0))
-                                                .py(px(4.0))
+                                                .px(px(7.0))
+                                                .py(px(3.0))
                                                 .rounded(px(6.0))
                                                 .border_1()
                                                 .border_color(move || pal().border)
@@ -1231,9 +1225,9 @@ fn mobile_single_channel_view(
                                 .child(
                                     view()
                                         .flex_col()
-                                        .gap(px(10.0))
-                                        .px(px(14.0))
-                                        .py(px(12.0))
+                                        .gap(px(6.0))
+                                        .px(px(10.0))
+                                        .py(px(8.0))
                                         .child(when(
                                             move || {
                                                 let t = turn_sig.get();
@@ -1267,7 +1261,7 @@ fn mobile_single_channel_view(
                                                     })
                                                     .selectable(true)
                                                     .links(TextViewLinks::Open)
-                                                    .text_size(px(14.0))
+                                                    .text_size(px(13.5))
                                                     .text_color(move || pal().text_primary)
                                             },
                                         ))
@@ -1298,8 +1292,8 @@ fn mobile_single_channel_view(
                                             move || {
                                                 view()
                                                     .flex_col()
-                                                    .gap(px(4.0))
-                                                    .pt(px(6.0))
+                                                    .gap(px(2.0))
+                                                    .pt(px(4.0))
                                                     .border_t_1()
                                                     .border_color(move || pal().border_subtle)
                                                     .child(
@@ -1333,8 +1327,8 @@ fn mobile_single_channel_view(
                                             move || {
                                                 view()
                                                     .flex_col()
-                                                    .gap(px(6.0))
-                                                    .pt(px(8.0))
+                                                    .gap(px(4.0))
+                                                    .pt(px(6.0))
                                                     .border_t_1()
                                                     .border_color(move || pal().border_subtle)
                                                     .child(
@@ -1365,8 +1359,8 @@ fn mobile_single_channel_view(
                                                                 |(idx, _)| *idx,
                                                                 move |item, _| {
                                                                     view()
-                                                                        .px(px(10.0))
-                                                                        .py(px(6.0))
+                                                                        .px(px(8.0))
+                                                                        .py(px(3.0))
                                                                         .rounded(px(999.0))
                                                                         .border_1()
                                                                         .border_color(move || {
@@ -1422,21 +1416,21 @@ fn mobile_compare_view(
     scroll().flex_1().min_h(px(0.0)).child(
         view()
             .flex_col()
-            .gap(px(12.0))
-            .px(px(14.0))
-            .py(px(14.0))
+            .gap(px(8.0))
+            .px(px(8.0))
+            .py(px(8.0))
             // Latest question header banner
             .child(
                 view()
-                    .px(px(14.0))
-                    .py(px(10.0))
-                    .rounded(px(12.0))
+                    .px(px(10.0))
+                    .py(px(6.0))
+                    .rounded(px(8.0))
                     .border_1()
                     .border_color(move || pal().accent_border)
                     .bg(move || pal().accent_soft)
                     .child(
                         text(move || format!("对比问题：{}", latest_question()))
-                            .text_size(px(13.5))
+                            .text_size(px(12.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(move || pal().text_primary),
                     ),
@@ -1457,7 +1451,7 @@ fn mobile_compare_view(
                     let is_copied = move || copied_channel.get() == Some(ch);
                     view()
                         .flex_col()
-                        .rounded(px(14.0))
+                        .rounded(px(8.0))
                         .border_1()
                         .border_color(move || pal().border)
                         .bg(move || pal().surface)
@@ -1467,8 +1461,8 @@ fn mobile_compare_view(
                                 .flex_row()
                                 .items_center()
                                 .justify_between()
-                                .px(px(12.0))
-                                .py(px(8.0))
+                                .px(px(10.0))
+                                .py(px(6.0))
                                 .border_b_1()
                                 .border_color(move || pal().border_subtle)
                                 .bg(move || pal().surface_subtle)
@@ -1516,8 +1510,8 @@ fn mobile_compare_view(
                                         .gap(px(6.0))
                                         .child(
                                             view()
-                                                .px(px(8.0))
-                                                .py(px(3.5))
+                                                .px(px(7.0))
+                                                .py(px(3.0))
                                                 .rounded(px(6.0))
                                                 .border_1()
                                                 .border_color(move || pal().border)
@@ -1564,8 +1558,8 @@ fn mobile_compare_view(
                                         )
                                         .child(
                                             view()
-                                                .px(px(8.0))
-                                                .py(px(3.5))
+                                                .px(px(7.0))
+                                                .py(px(3.0))
                                                 .rounded(px(6.0))
                                                 .bg(move || pal().accent_soft)
                                                 .cursor_pointer()
@@ -1584,8 +1578,8 @@ fn mobile_compare_view(
                         )
                         .child(
                             view()
-                                .px(px(12.0))
-                                .py(px(10.0))
+                                .px(px(10.0))
+                                .py(px(8.0))
                                 .child(when(
                                     move || {
                                         col_st()
@@ -1658,45 +1652,9 @@ fn mobile_compare_view(
     )
 }
 
-fn mobile_icon_btn(
-    label: impl Fn() -> String + 'static,
-    active: impl Fn() -> bool + 'static,
-    on_press: impl Fn() + 'static,
-) -> impl IntoElement {
-    let active_bg = std::rc::Rc::new(active);
-    let active_border = active_bg.clone();
-    let active_text = active_bg.clone();
-    view()
-        .px(px(8.0))
-        .py(px(6.0))
-        .rounded(px(8.0))
-        .border_1()
-        .border_color(move || {
-            if active_border() {
-                pal().accent_border
-            } else {
-                pal().border_subtle
-            }
-        })
-        .bg(move || {
-            if active_bg() {
-                pal().accent_soft
-            } else {
-                pal().surface_subtle
-            }
-        })
-        .cursor_pointer()
-        .on_press(on_press)
-        .child(
-            text(label)
-                .text_size(px(12.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(move || {
-                    if active_text() {
-                        pal().accent_text
-                    } else {
-                        pal().text_secondary
-                    }
-                }),
-        )
+fn settings_section_title(label: impl Fn() -> String + 'static) -> impl IntoElement {
+    text(label)
+        .text_size(px(11.5))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(move || pal().text_muted)
 }
