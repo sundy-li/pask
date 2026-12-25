@@ -231,3 +231,32 @@ test("mobile/android viewport streams answers, switches channel tabs, and suppor
   await app.waitFor("id:mobile-settings-done", { state: "gone" });
   await app.waitFor("一键群发 · 多 AI 对比", { timeout: 5000 });
 });
+
+
+test("mobile/android Settings opens and closes the in-app WebView login view", async () => {
+  const app = await open(".", { width: 412, height: 915 });
+  await app.waitFor("text:发送");
+
+  // Open Settings and verify login/logout buttons are present
+  await app.press("id:mobile-settings-btn");
+  await app.waitFor("id:mobile-settings-done");
+  await app.waitFor("id:mobile-login-doubao");
+  await app.waitFor("id:mobile-logout-doubao");
+
+  // Tap 登录 on 豆包 -> opens full-screen in-app WebView login modal
+  await app.press("id:mobile-login-doubao");
+  await app.waitFor("id:mobile-webview-login-modal");
+  const modalTexts = app.texts();
+  expect(modalTexts).toContain("登录 豆包");
+  expect(modalTexts).toContain("检测登录");
+  expect(modalTexts).toContain("关闭");
+
+  // Tapping 检测登录 in headless mock environment shows waiting status without crashing
+  await app.press("id:mobile-login-check-btn");
+  await app.waitFor("尚未检测到登录态，请先在页面完成登录", { timeout: 3000 });
+
+  // Closing the login modal returns cleanly to the main mobile view
+  await app.press("id:mobile-login-close-btn");
+  await app.waitFor("id:mobile-webview-login-modal", { state: "gone" });
+  await app.waitFor("text:发送");
+});

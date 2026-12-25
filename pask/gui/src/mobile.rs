@@ -12,7 +12,7 @@
 //! - Ergonomic bottom multi-AI composer dock with >= 44px touch targets and keyboard/safe-area
 //!   inset awareness
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -20,7 +20,7 @@ use nsh_base::input;
 use nsh_base::text_view::{MarkdownOptions, TextViewLinks, text_view};
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
-use pask_cli::{Channel, LoginState};
+use pask_cli::{Channel, LoginState, config, login};
 
 use crate::backend::{BackendCmd, BackendHandle};
 use crate::palette::Palette;
@@ -40,6 +40,7 @@ pub struct MobileAppProps {
     pub active_tab: Signal<MobileTab>,
     pub theme_mode: Signal<ThemeMode>,
     pub show_channel_picker: Signal<bool>,
+    pub webview_login_channel: Signal<Option<Channel>>,
     pub show_login_panel: Signal<bool>,
     pub show_history_panel: Signal<bool>,
     pub input_text: Signal<String>,
@@ -61,6 +62,7 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
     let theme_mode = p.theme_mode;
     // The channel picker signal now drives the unified Settings sheet.
     let show_settings = p.show_channel_picker;
+    let webview_login_channel = p.webview_login_channel;
     let _ = (p.show_login_panel, p.show_history_panel);
     let input_text = p.input_text;
     let history = p.history;
@@ -74,7 +76,7 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
     let submit_for_btn = p.submit_question.clone();
     let do_reset_settings = p.do_reset.clone();
 
-    let is_android = cfg!(target_os = "android") || os() == Os::Android;
+    let _is_android = cfg!(target_os = "android") || os() == Os::Android;
 
     view()
         .w_full()
@@ -87,6 +89,28 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                 .h(move || safe_area().top)
                 .bg(move || pal().surface),
         )
+        // === IN-APP WEBVIEW LOGIN MODAL (FULL-SCREEN) ===
+        .child(when(
+            move || webview_login_channel.get().is_some(),
+            move || {
+                mobile_webview_login_modal(
+                    webview_login_channel,
+                    notice,
+                    backend_stored,
+                )
+            },
+        ))
+        // === MAIN MOBILE INTERFACE (HIDDEN WHILE WEBVIEW LOGIN IS OPEN) ===
+        .child(when(
+            move || webview_login_channel.get().is_none(),
+            move || {
+                let do_reset_settings = do_reset_settings.clone();
+                let submit_for_input = submit_for_input.clone();
+                let submit_for_btn = submit_for_btn.clone();
+                view()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .flex_col()
         // === SINGLE COMPACT TOP BAR: channel tabs (scrollable) + Settings ===
         .child(
             view()
@@ -609,14 +633,11 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                     ))
                                     // Account status
                                     .child(settings_section_title(|| "账号状态".to_string()))
-                                    .child(when(
-                                        move || is_android,
-                                        move || {
-                                            text("元宝、秘塔、智谱、Kimi 可免登录直接使用；其他渠道需已导入登录态。")
-                                                .text_size(px(11.0))
-                                                .text_color(move || pal().text_muted)
-                                        },
-                                    ))
+                                    .child(
+                                        text("点击「登录」将在应用内打开网页登录，自动同步 Cookie 与登录态，无需手动贴 Token。")
+                                            .text_size(px(11.0))
+                                            .text_color(move || pal().text_muted),
+                                    )
                                     .child(
                                         view()
                                             .flex_row()
@@ -631,6 +652,7 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                                         .unwrap_or(LoginState::Guest)
                                                 };
                                                 let is_logging_in = move || logging_in_channel.get() == Some(ch);
+                                                let supports_login = login::site(ch).is_some();
                                                 view()
                                                     .flex_row()
                                                     .items_center()
@@ -666,23 +688,46 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                                         .text_color(move || pal().text_muted),
                                                     )
                                                     .child(when(
-                                                        move || !is_android && ch.requires_login(),
+                                                        move || supports_login,
                                                         move || {
                                                             view()
+                                                                .test_id(login_test_id(ch))
                                                                 .px(px(6.0))
                                                                 .py(px(2.0))
                                                                 .rounded(px(5.0))
                                                                 .bg(move || pal().accent_soft)
                                                                 .cursor_pointer()
                                                                 .on_press(move || {
-                                                                    backend_stored
-                                                                        .with(|b| b.send(BackendCmd::Login(ch)));
+                                                                    show_settings.set(false);
+                                                                    webview_login_channel.set(Some(ch));
                                                                 })
                                                                 .child(
                                                                     text("登录")
                                                                         .text_size(px(11.0))
                                                                         .font_weight(FontWeight::MEDIUM)
                                                                         .text_color(move || pal().accent_text),
+                                                                )
+                                                        },
+                                                    ))
+                                                    .child(when(
+                                                        move || supports_login && state_fn() == LoginState::LoggedIn,
+                                                        move || {
+                                                            view()
+                                                                .test_id(logout_test_id(ch))
+                                                                .px(px(6.0))
+                                                                .py(px(2.0))
+                                                                .rounded(px(5.0))
+                                                                .bg(move || pal().surface_recessed)
+                                                                .cursor_pointer()
+                                                                .on_press(move || {
+                                                                    backend_stored
+                                                                        .with(|b| b.send(BackendCmd::Logout(ch)));
+                                                                })
+                                                                .child(
+                                                                    text("退出")
+                                                                        .text_size(px(11.0))
+                                                                        .font_weight(FontWeight::MEDIUM)
+                                                                        .text_color(move || pal().text_secondary),
                                                                 )
                                                         },
                                                     ))
@@ -875,6 +920,8 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                         ),
                 )
         )
+            },
+        ))
         // Bottom safe-area + software keyboard spacer
         .child(
             view()
@@ -1657,4 +1704,388 @@ fn settings_section_title(label: impl Fn() -> String + 'static) -> impl IntoElem
         .text_size(px(11.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(move || pal().text_muted)
+}
+
+
+/// Standard Android Mobile Chrome User-Agent (without the `; wv` WebView token
+/// that some OAuth providers reject).
+const MOBILE_CHROME_UA: &str = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+
+fn mobile_webview_login_modal(
+    webview_login_channel: Signal<Option<Channel>>,
+    notice: Signal<Option<String>>,
+    backend_stored: Stored<BackendHandle>,
+) -> impl IntoElement {
+    let ch = webview_login_channel.get().unwrap_or(Channel::Doubao);
+    let site_opt = login::site(ch);
+    let initial_url = site_opt
+        .as_ref()
+        .map(|s| s.url.to_string())
+        .unwrap_or_else(|| "about:blank".to_string());
+
+    let wv_ref = element_ref();
+    let status_text: Signal<String> = signal("请在下方完成登录，将自动检测登录态…".to_string());
+    let checking: Signal<bool> = signal(false);
+    let wv_unavailable: Signal<bool> = signal(false);
+    spawn(async move {
+        if !web_view_available().await {
+            wv_unavailable.set(true);
+        }
+    });
+
+    // Run one login-detection pass (reads Android CookieManager HttpOnly cookies +
+    // document.cookie + required localStorage/script tokens, then saves Session).
+    let run_check = {
+        let wv_ref = wv_ref.clone();
+        move |manual: bool| {
+            let Some(active_ch) = webview_login_channel.get() else {
+                return;
+            };
+            if checking.get() {
+                return;
+            }
+            let Some(site) = login::site(active_ch) else {
+                webview_login_channel.set(None);
+                return;
+            };
+
+            checking.set(true);
+            if manual {
+                status_text.set("正在检测 Cookie 与登录态…".to_string());
+            }
+
+            let wv_ref = wv_ref.clone();
+            spawn(async move {
+                let res = probe_and_save_webview_session(active_ch, &site, &wv_ref).await;
+                checking.set(false);
+                // Guard against the user having already closed the modal while probing.
+                if webview_login_channel.get() != Some(active_ch) {
+                    return;
+                }
+                match res {
+                    Ok(ProbeOutcome::Saved) => {
+                        backend_stored.with(|b| b.send(BackendCmd::RefreshLogin));
+                        webview_login_channel.set(None);
+                        notice.set(Some(format!(
+                            "{} 登录成功，已自动保存登录态",
+                            active_ch.label()
+                        )));
+                    }
+                    Ok(ProbeOutcome::WaitingCookies) => {
+                        if manual {
+                            status_text.set("尚未检测到登录态，请先在页面完成登录".to_string());
+                        }
+                    }
+                    Ok(ProbeOutcome::WaitingStorage) => {
+                        if manual {
+                            status_text.set("已检测到 Cookie，正在等待页面令牌就绪…".to_string());
+                        }
+                    }
+                    Err(err) => {
+                        if manual {
+                            status_text.set(format!("检测失败：{err}"));
+                        }
+                    }
+                }
+            });
+        }
+    };
+
+    // Automatic background polling every 1.5s while the login WebView is open.
+    let poll_check = run_check.clone();
+    set_interval(Duration::from_millis(1500), move || {
+        if webview_login_channel.get().is_some() {
+            poll_check(false);
+        }
+    });
+
+    let on_load_check = run_check.clone();
+    let on_nav_check = run_check.clone();
+    let on_btn_check = run_check.clone();
+
+    view()
+        .test_id("mobile-webview-login-modal")
+        .flex_1()
+        .min_h(px(0.0))
+        .flex_col()
+        .bg(move || pal().surface)
+        // Compact modal top bar
+        .child(
+            view()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(6.0))
+                .px(px(10.0))
+                .py(px(6.0))
+                .border_b_1()
+                .border_color(move || pal().border)
+                .bg(move || pal().surface)
+                .child(
+                    view()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .flex_col()
+                        .gap(px(1.0))
+                        .child(
+                            text(format!("登录 {}", ch.label()))
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(move || pal().text_primary),
+                        )
+                        .child(
+                            text(move || status_text.get())
+                                .text_size(px(11.0))
+                                .text_color(move || pal().text_muted),
+                        ),
+                )
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .flex_shrink_0()
+                        .child(
+                            view()
+                                .test_id("mobile-login-check-btn")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(7.0))
+                                .border_1()
+                                .border_color(move || pal().accent_border)
+                                .bg(move || pal().accent_soft)
+                                .cursor_pointer()
+                                .on_press(move || on_btn_check(true))
+                                .child(
+                                    text(move || {
+                                        if checking.get() { "检测中…" } else { "检测登录" }
+                                    })
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(move || pal().accent_text),
+                                ),
+                        )
+                        .child(
+                            view()
+                                .test_id("mobile-login-close-btn")
+                                .px(px(9.0))
+                                .py(px(5.0))
+                                .rounded(px(7.0))
+                                .border_1()
+                                .border_color(move || pal().border)
+                                .bg(move || pal().surface_subtle)
+                                .cursor_pointer()
+                                .on_press(move || webview_login_channel.set(None))
+                                .child(
+                                    text("关闭")
+                                        .text_size(px(12.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || pal().text_secondary),
+                                ),
+                        ),
+                ),
+        )
+        // Embedded native WebView (or fallback notice on headless / non-webview hosts)
+        .child(when(
+            move || !wv_unavailable.get(),
+            move || {
+                let on_load_check = on_load_check.clone();
+                let on_nav_check = on_nav_check.clone();
+                web_view(initial_url.clone())
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .element_ref(&wv_ref)
+                    .user_agent(MOBILE_CHROME_UA)
+                    .java_script_enabled(true)
+                    .scrollable(true)
+                    .zoomable(true)
+                    .on_unavailable(move |_msg: &str| {
+                        wv_unavailable.set(true);
+                    })
+                    .on_load(move |_nav: &WebNavigation| {
+                        on_load_check(false);
+                    })
+                    .on_navigation_state_change(move |_nav: &WebNavigation| {
+                        on_nav_check(false);
+                    })
+            },
+        ))
+        .child(when(
+            move || wv_unavailable.get(),
+            move || {
+                view()
+                    .flex_1()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .p(px(20.0))
+                    .bg(move || pal().canvas)
+                    .child(
+                        text(format!("{} 应用内登录网页", ch.label()))
+                            .text_size(px(15.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || pal().text_primary),
+                    )
+                    .child(
+                        text(
+                            site_opt
+                                .as_ref()
+                                .map(|s| s.url)
+                                .unwrap_or("about:blank"),
+                        )
+                        .text_size(px(12.0))
+                        .text_color(move || pal().text_muted),
+                    )
+                    .child(
+                        text("当前无头/测试环境未启用原生 WebView；在 Android 真机上将直接加载上述登录页并自动提取 Cookie。")
+                            .text_size(px(12.0))
+                            .text_color(move || pal().text_secondary),
+                    )
+            },
+        ))
+}
+
+enum ProbeOutcome {
+    Saved,
+    WaitingCookies,
+    WaitingStorage,
+}
+
+async fn probe_and_save_webview_session(
+    ch: Channel,
+    site: &login::Site,
+    wv_ref: &ElementRef,
+) -> Result<ProbeOutcome, String> {
+    // 1. Read all cookies (including HttpOnly) from Android CookieManager via JNI.
+    let mut header_strings: Vec<String> = Vec::new();
+    match crate::android_cookies::get_cookies_for_urls(site.cookie_urls) {
+        Ok(pairs) if !pairs.is_empty() => {
+            header_strings.push(login::format_cookie_header(&pairs));
+        }
+        Ok(_) => {}
+        Err(err) => {
+            eprintln!("pask-gui: android CookieManager read failed for {}: {err}", ch.id());
+        }
+    }
+
+    // 2. Supplement with document.cookie from the active WebView page (if evaluate is available).
+    if web_evaluate_available().await {
+        if let Ok(eval) = wv_ref
+            .evaluate(
+                "document.cookie || ''",
+                eval_opts(3),
+            )
+            .await
+        {
+            if let Some(s) = eval.value.as_str()
+                && !s.trim().is_empty()
+            {
+                header_strings.push(s.to_string());
+            }
+        }
+    }
+
+    let refs: Vec<&str> = header_strings.iter().map(String::as_str).collect();
+    let cookies = login::merge_cookie_headers(refs);
+
+    if !login::cookies_ready(site, &cookies) {
+        return Ok(ProbeOutcome::WaitingCookies);
+    }
+
+    // 3. Collect required localStorage keys and/or page script tokens (e.g. ChatGPT access_token).
+    let mut storage: BTreeMap<String, String> = BTreeMap::new();
+    if web_evaluate_available().await {
+        if !site.storage.is_empty() {
+            let keys_json = serde_json::to_string(site.storage).unwrap_or_else(|_| "[]".into());
+            let js = format!(
+                "(() => {{ const out = {{}}; for (const k of {keys_json}) {{ const v = localStorage.getItem(k); if (v) out[k] = v; }} return JSON.stringify(out); }})()"
+            );
+            if let Ok(eval) = wv_ref
+                .evaluate(
+                    js,
+                    eval_opts(4),
+                )
+                .await
+            {
+                merge_json_string_map(&eval.value, &mut storage);
+            }
+        }
+
+        if let Some(script) = site.script {
+            if let Ok(eval) = wv_ref
+                .evaluate(
+                    script,
+                    eval_opts(6),
+                )
+                .await
+            {
+                merge_json_string_map(&eval.value, &mut storage);
+            }
+        }
+    }
+
+    if !login::storage_ready(site, &storage) {
+        return Ok(ProbeOutcome::WaitingStorage);
+    }
+
+    // 4. Persist session using pask-cli's exact sessions/<channel>.json format.
+    let session = login::build_session(&cookies, storage);
+    config::save_session(ch, &session).map_err(|e| format!("{e:#}"))?;
+    Ok(ProbeOutcome::Saved)
+}
+
+fn merge_json_string_map(val: &nsh_core::JsonValue, out: &mut BTreeMap<String, String>) {
+    // Evaluation returns either a JSON string containing an encoded object or a JSON object directly.
+    if let Some(s) = val.as_str() {
+        if let Ok(serde_json::Value::Object(map)) = serde_json::from_str::<serde_json::Value>(s) {
+            for (k, v) in map {
+                if let Some(sv) = v.as_str()
+                    && !sv.is_empty()
+                {
+                    out.insert(k, sv.to_string());
+                }
+            }
+        }
+    } else if let Some(map) = val.as_object() {
+        for (k, v) in map {
+            if let Some(sv) = v.as_str()
+                && !sv.is_empty()
+            {
+                out.insert(k.clone(), sv.to_string());
+            }
+        }
+    }
+}
+
+fn eval_opts(secs: u64) -> EvaluateOptions {
+    let mut opts = EvaluateOptions::default();
+    opts.timeout = Duration::from_secs(secs);
+    opts
+}
+
+fn login_test_id(ch: Channel) -> &'static str {
+    match ch {
+        Channel::Qq => "mobile-login-qq",
+        Channel::Metaso => "mobile-login-metaso",
+        Channel::Glm => "mobile-login-glm",
+        Channel::Kimi => "mobile-login-kimi",
+        Channel::Kagi => "mobile-login-kagi",
+        Channel::Gpt => "mobile-login-gpt",
+        Channel::Gemini => "mobile-login-gemini",
+        Channel::Doubao => "mobile-login-doubao",
+    }
+}
+
+fn logout_test_id(ch: Channel) -> &'static str {
+    match ch {
+        Channel::Qq => "mobile-logout-qq",
+        Channel::Metaso => "mobile-logout-metaso",
+        Channel::Glm => "mobile-logout-glm",
+        Channel::Kimi => "mobile-logout-kimi",
+        Channel::Kagi => "mobile-logout-kagi",
+        Channel::Gpt => "mobile-logout-gpt",
+        Channel::Gemini => "mobile-logout-gemini",
+        Channel::Doubao => "mobile-logout-doubao",
+    }
 }

@@ -7,6 +7,7 @@
 //!   timing/status pills, comfortable Markdown reading typography, and clickable follow-up chips
 //! - Anchored bottom composer with aligned primary Ask/Stop CTA and clear keyboard hints
 
+pub mod android_cookies;
 pub mod backend;
 pub mod mobile;
 pub mod palette;
@@ -138,6 +139,7 @@ pub fn App() -> impl IntoElement {
     let show_login_panel: Signal<bool> = signal(false);
     let show_history_panel: Signal<bool> = signal(false);
     let show_channel_picker: Signal<bool> = signal(false);
+    let webview_login_channel: Signal<Option<Channel>> = signal(None);
     let mobile_tab: Signal<MobileTab> = signal(MobileTab::Channel(initial_focus));
     let layout_env_override: Option<String> = std::env::var("PASK_GUI_LAYOUT").ok();
 
@@ -418,7 +420,9 @@ pub fn App() -> impl IntoElement {
         focused_channel.set(next);
     });
     on_key("escape", move |_| {
-        if answering.get() {
+        if webview_login_channel.get().is_some() {
+            webview_login_channel.set(None);
+        } else if answering.get() {
             backend_stored.with(|b| b.send(BackendCmd::Stop));
         } else {
             show_channel_picker.set(false);
@@ -427,6 +431,10 @@ pub fn App() -> impl IntoElement {
         }
     });
     on_back_press(move || {
+        if webview_login_channel.get().is_some() {
+            webview_login_channel.set(None);
+            return true;
+        }
         if show_channel_picker.get() {
             show_channel_picker.set(false);
             return true;
@@ -1053,6 +1061,7 @@ pub fn App() -> impl IntoElement {
         active_tab: mobile_tab,
         theme_mode,
         show_channel_picker,
+        webview_login_channel,
         show_login_panel,
         show_history_panel,
         input_text,
