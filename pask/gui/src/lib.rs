@@ -1,23 +1,27 @@
 //! Native desktop GUI for `pask`, built with Native Shell (NSH).
 //!
-//! Layout mirrors the `pask` TUI:
-//! - Top bar with channel toggles (with login status dots) and actions (Solo, New, History, Login, Theme)
-//! - Side-by-side channel columns with focus highlight, streaming status/timing, and Markdown rendering
-//! - Bottom input bar for questions, follow-ups, and slash commands (/new, /solo, /help)
+//! Layout mirrors the `pask` TUI while following native desktop UI/UX principles:
+//! - Elevated top toolbar with brand anchor, channel selector pills (with login status dots),
+//!   and subordinate utility controls (Solo, New Chat, History, Logins, Theme)
+//! - Side-by-side channel cards over a subtle canvas backdrop, with structured headers,
+//!   timing/status pills, comfortable Markdown reading typography, and clickable follow-up chips
+//! - Anchored bottom composer with aligned primary Ask/Stop CTA and clear keyboard hints
 
 pub mod backend;
+pub mod palette;
 pub mod state;
 
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
+use nsh_base::input;
 use nsh_base::text_view::{MarkdownOptions, TextViewLinks, text_view};
-use nsh_base::{input, theme};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::prelude::*;
 use pask_cli::{Channel, LoginState, config};
 
 use backend::{BackendCmd, BackendEvent, BackendHandle, spawn_backend};
+use palette::Palette;
 use state::{
     ChannelColumn, ColumnStatus, ThemeMode, TurnEntry, cycle_focus, login_state_label,
     merge_related, question_markdown, split_follow_up_prompts, toggle_channel,
@@ -56,26 +60,21 @@ fn default_channels() -> Vec<Channel> {
     vec![Channel::Qq, Channel::Metaso, Channel::Glm, Channel::Doubao]
 }
 
-fn login_dot_color(state: LoginState) -> Rgba {
-    match state {
-        LoginState::NoLoginNeeded | LoginState::LoggedIn => rgb(0x16a34a),
-        LoginState::Guest => rgb(0xd97706),
-        LoginState::NeedsLogin => rgb(0xdc2626),
+fn initial_theme_mode() -> ThemeMode {
+    match std::env::var("PASK_GUI_THEME")
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "light" => ThemeMode::Light,
+        "dark" => ThemeMode::Dark,
+        _ => ThemeMode::System,
     }
 }
 
-fn status_color(status: ColumnStatus) -> Rgba {
-    match status {
-        ColumnStatus::Done => rgb(0x16a34a),
-        ColumnStatus::Answering => rgb(0x2563eb),
-        ColumnStatus::Error => rgb(0xdc2626),
-        ColumnStatus::Stopped => rgb(0xd97706),
-        ColumnStatus::Idle => rgb(0x6b7280),
-    }
-}
-
-fn focus_accent() -> Rgba {
-    rgb(0x2563eb)
+fn pal() -> Palette {
+    Palette::for_dark(dark())
 }
 
 #[component]
@@ -85,11 +84,20 @@ pub fn App() -> impl IntoElement {
 
     let initial_selected = default_channels();
     let initial_focus = initial_selected.first().copied().unwrap_or(Channel::Qq);
+    let initial_theme = initial_theme_mode();
+    if initial_theme != ThemeMode::System {
+        let appearance = match initial_theme {
+            ThemeMode::Light => Appearance::Light,
+            ThemeMode::Dark => Appearance::Dark,
+            ThemeMode::System => Appearance::System,
+        };
+        set_color_scheme(appearance);
+    }
 
     let selected_channels: Signal<Vec<Channel>> = signal(initial_selected);
     let focused_channel: Signal<Channel> = signal(initial_focus);
     let solo_mode: Signal<bool> = signal(false);
-    let theme_mode: Signal<ThemeMode> = signal(ThemeMode::System);
+    let theme_mode: Signal<ThemeMode> = signal(initial_theme);
     let show_login_panel: Signal<bool> = signal(false);
     let show_history_panel: Signal<bool> = signal(false);
 
@@ -419,21 +427,21 @@ pub fn App() -> impl IntoElement {
         view()
             .flex_1()
             .flex_col()
-            .bg(move || theme().background)
-            .text_color(move || theme().foreground)
+            .bg(move || pal().canvas)
+            .text_color(move || pal().text_primary)
             // === TOP TOOLBAR ===
             .child(
                 view()
                     .flex_row()
                     .items_center()
                     .justify_between()
-                    .px(px(12.0))
-                    .py(px(8.0))
-                    .gap(px(10.0))
+                    .px(px(16.0))
+                    .py(px(10.0))
+                    .gap(px(12.0))
                     .border_b_1()
-                    .border_color(move || theme().border)
-                    .bg(move || theme().card)
-                    // Left: brand + channel selector pills
+                    .border_color(move || pal().border)
+                    .bg(move || pal().surface)
+                    // Left: brand mark + divider + channel selector pills
                     .child(
                         view()
                             .flex_row()
@@ -442,11 +450,32 @@ pub fn App() -> impl IntoElement {
                             .gap(px(6.0))
                             .flex_1()
                             .child(
-                                text("pask")
-                                    .text_size(px(16.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .mr(px(6.0))
-                                    .text_color(move || theme().foreground),
+                                view()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .pr(px(4.0))
+                                    .child(
+                                        view()
+                                            .w(px(9.0))
+                                            .h(px(9.0))
+                                            .rounded(px(3.0))
+                                            .bg(move || pal().accent),
+                                    )
+                                    .child(
+                                        text("pask")
+                                            .text_size(px(16.0))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(move || pal().text_primary),
+                                    ),
+                            )
+                            // Vertical hairline divider between brand and channels
+                            .child(
+                                view()
+                                    .w(px(1.0))
+                                    .h(px(18.0))
+                                    .mx(px(4.0))
+                                    .bg(move || pal().border),
                             )
                             .children(Channel::ALL.iter().copied().map(move |ch| {
                                 let is_selected = move || selected_channels.get().contains(&ch);
@@ -460,29 +489,26 @@ pub fn App() -> impl IntoElement {
                                 view()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(5.0))
-                                    .px(px(10.0))
-                                    .py(px(4.0))
+                                    .gap(px(6.0))
+                                    .px(px(11.0))
+                                    .py(px(5.0))
                                     .rounded(px(999.0))
                                     .border_1()
                                     .border_color(move || {
                                         if is_selected() {
-                                            focus_accent().into()
+                                            pal().accent_border
                                         } else {
-                                            theme().border
+                                            pal().border_subtle
                                         }
                                     })
                                     .bg(move || {
                                         if is_selected() {
-                                            if dark() {
-                                                rgba(0x2563eb33).into()
-                                            } else {
-                                                rgb(0xeff6ff).into()
-                                            }
+                                            pal().accent_soft
                                         } else {
-                                            theme().background
+                                            pal().surface_subtle
                                         }
                                     })
+                                    .hover(|s| s.opacity(0.86))
                                     .cursor_pointer()
                                     .on_press(move || {
                                         let next = toggle_channel(&selected_channels.get(), ch);
@@ -495,29 +521,26 @@ pub fn App() -> impl IntoElement {
                                     })
                                     .child(
                                         view()
-                                            .w(px(7.0))
-                                            .h(px(7.0))
+                                            .w(px(6.5))
+                                            .h(px(6.5))
                                             .rounded(px(999.0))
-                                            .bg(move || login_dot_color(login_st())),
+                                            .bg(move || pal().login_dot(login_st())),
                                     )
                                     .child(
                                         text(ch.label())
                                             .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
                                             .text_color(move || {
                                                 if is_selected() {
-                                                    if dark() {
-                                                        rgb(0x93c5fd).into()
-                                                    } else {
-                                                        rgb(0x1d4ed8).into()
-                                                    }
+                                                    pal().accent_text
                                                 } else {
-                                                    theme().muted_foreground
+                                                    pal().text_secondary
                                                 }
                                             }),
                                     )
                             })),
                     )
-                    // Right: toolbar actions
+                    // Right: subordinate utility controls
                     .child(
                         view()
                             .flex_row()
@@ -578,12 +601,12 @@ pub fn App() -> impl IntoElement {
                 move || {
                     view()
                         .flex_col()
-                        .gap(px(6.0))
-                        .px(px(14.0))
-                        .py(px(10.0))
+                        .gap(px(10.0))
+                        .px(px(16.0))
+                        .py(px(12.0))
                         .border_b_1()
-                        .border_color(move || theme().border)
-                        .bg(move || theme().muted)
+                        .border_color(move || pal().border)
+                        .bg(move || pal().surface_subtle)
                         .child(
                             view()
                                 .flex_row()
@@ -591,9 +614,9 @@ pub fn App() -> impl IntoElement {
                                 .justify_between()
                                 .child(
                                     text("Channel Login Status (opens browser via pask login)")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(move || theme().foreground),
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || pal().text_primary),
                                 )
                                 .child(toolbar_btn(
                                     move || "Close".to_string(),
@@ -624,35 +647,37 @@ pub fn App() -> impl IntoElement {
                                                 .flex_row()
                                                 .items_center()
                                                 .gap(px(8.0))
-                                                .px(px(10.0))
-                                                .py(px(6.0))
-                                                .rounded(px(8.0))
+                                                .px(px(12.0))
+                                                .py(px(8.0))
+                                                .rounded(px(10.0))
                                                 .border_1()
-                                                .border_color(move || theme().border)
-                                                .bg(move || theme().card)
+                                                .border_color(move || pal().border)
+                                                .bg(move || pal().surface)
                                                 .child(
                                                     view()
-                                                        .w(px(8.0))
-                                                        .h(px(8.0))
+                                                        .w(px(7.5))
+                                                        .h(px(7.5))
                                                         .rounded(px(999.0))
-                                                        .bg(move || login_dot_color(st())),
+                                                        .bg(move || pal().login_dot(st())),
                                                 )
                                                 .child(
                                                     text(ch.label())
                                                         .text_size(px(12.5))
-                                                        .font_weight(FontWeight::BOLD),
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(move || pal().text_primary),
                                                 )
                                                 .child(
                                                     text(move || login_state_label(st()))
                                                         .text_size(px(11.5))
-                                                        .text_color(move || theme().muted_foreground),
+                                                        .text_color(move || pal().text_muted),
                                                 )
                                                 .child(
                                                     view()
-                                                        .px(px(8.0))
-                                                        .py(px(3.0))
+                                                        .px(px(10.0))
+                                                        .py(px(4.0))
                                                         .rounded(px(6.0))
-                                                        .bg(move || focus_accent())
+                                                        .bg(move || pal().accent)
+                                                        .hover(|s| s.opacity(0.88))
                                                         .cursor_pointer()
                                                         .on_press(move || {
                                                             if !busy() {
@@ -663,9 +688,14 @@ pub fn App() -> impl IntoElement {
                                                         })
                                                         .child(
                                                             text(move || {
-                                                                if busy() { "Logging in…" } else { "Login" }
+                                                                if busy() {
+                                                                    "Logging in…"
+                                                                } else {
+                                                                    "Login"
+                                                                }
                                                             })
                                                             .text_size(px(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
                                                             .text_color(white()),
                                                         ),
                                                 )
@@ -673,11 +703,13 @@ pub fn App() -> impl IntoElement {
                                                     move || st() == LoginState::LoggedIn,
                                                     move || {
                                                         view()
-                                                            .px(px(8.0))
-                                                            .py(px(3.0))
+                                                            .px(px(9.0))
+                                                            .py(px(4.0))
                                                             .rounded(px(6.0))
                                                             .border_1()
-                                                            .border_color(move || theme().border)
+                                                            .border_color(move || pal().border)
+                                                            .bg(move || pal().surface_subtle)
+                                                            .hover(|s| s.opacity(0.85))
                                                             .cursor_pointer()
                                                             .on_press(move || {
                                                                 backend_stored.with(|b| {
@@ -687,8 +719,9 @@ pub fn App() -> impl IntoElement {
                                                             .child(
                                                                 text("Logout")
                                                                     .text_size(px(11.5))
+                                                                    .font_weight(FontWeight::MEDIUM)
                                                                     .text_color(move || {
-                                                                        theme().muted_foreground
+                                                                        pal().text_secondary
                                                                     }),
                                                             )
                                                     },
@@ -704,12 +737,12 @@ pub fn App() -> impl IntoElement {
                 move || {
                     view()
                         .flex_col()
-                        .gap(px(6.0))
-                        .px(px(14.0))
-                        .py(px(10.0))
+                        .gap(px(10.0))
+                        .px(px(16.0))
+                        .py(px(12.0))
                         .border_b_1()
-                        .border_color(move || theme().border)
-                        .bg(move || theme().muted)
+                        .border_color(move || pal().border)
+                        .bg(move || pal().surface_subtle)
                         .child(
                             view()
                                 .flex_row()
@@ -717,8 +750,9 @@ pub fn App() -> impl IntoElement {
                                 .justify_between()
                                 .child(
                                     text("Recent Questions (click to reuse)")
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::BOLD),
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || pal().text_primary),
                                 )
                                 .child(toolbar_btn(
                                     move || "Close".to_string(),
@@ -730,22 +764,23 @@ pub fn App() -> impl IntoElement {
                             move || history.get().is_empty(),
                             move || {
                                 text("No questions asked yet in this session.")
-                                    .text_size(px(12.0))
-                                    .text_color(move || theme().muted_foreground)
+                                    .text_size(px(12.5))
+                                    .text_color(move || pal().text_muted)
                             },
                         ))
                         .child(
-                            view().flex_row().flex_wrap().gap(px(6.0)).child(each(
+                            view().flex_row().flex_wrap().gap(px(8.0)).child(each(
                                 move || history.get(),
                                 |q| q.clone(),
                                 move |q_sig, _| {
                                     view()
-                                        .px(px(10.0))
-                                        .py(px(4.0))
-                                        .rounded(px(6.0))
+                                        .px(px(11.0))
+                                        .py(px(6.0))
+                                        .rounded(px(8.0))
                                         .border_1()
-                                        .border_color(move || theme().border)
-                                        .bg(move || theme().card)
+                                        .border_color(move || pal().border)
+                                        .bg(move || pal().surface)
+                                        .hover(|s| s.opacity(0.85))
                                         .cursor_pointer()
                                         .on_press(move || {
                                             input_text.set(q_sig.get());
@@ -753,8 +788,8 @@ pub fn App() -> impl IntoElement {
                                         })
                                         .child(
                                             text(move || q_sig.get())
-                                                .text_size(px(12.0))
-                                                .text_color(move || theme().foreground),
+                                                .text_size(px(12.5))
+                                                .text_color(move || pal().text_primary),
                                         )
                                 },
                             )),
@@ -766,8 +801,8 @@ pub fn App() -> impl IntoElement {
                 view()
                     .flex_1()
                     .flex_row()
-                    .gap(px(8.0))
-                    .p(px(8.0))
+                    .gap(px(12.0))
+                    .p(px(12.0))
                     .min_h(px(0.0))
                     .child(each(
                         visible_channels,
@@ -780,6 +815,7 @@ pub fn App() -> impl IntoElement {
                                 focused_channel,
                                 solo_mode,
                                 copied_channel,
+                                input_text,
                                 backend_stored,
                             )
                         },
@@ -793,64 +829,69 @@ pub fn App() -> impl IntoElement {
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .px(px(12.0))
-                        .py(px(4.0))
-                        .bg(move || theme().muted)
+                        .px(px(16.0))
+                        .py(px(7.0))
+                        .bg(move || pal().surface_subtle)
                         .border_t_1()
-                        .border_color(move || theme().border)
+                        .border_color(move || pal().border)
                         .child(
                             text(move || notice.get().unwrap_or_default())
                                 .text_size(px(12.0))
-                                .text_color(move || theme().foreground),
+                                .text_color(move || pal().text_secondary),
                         )
                         .child(
                             view()
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
+                                .hover(|s| s.opacity(0.8))
                                 .cursor_pointer()
                                 .on_press(move || notice.set(None))
                                 .child(
                                     text("Dismiss")
                                         .text_size(px(11.5))
-                                        .text_color(move || theme().muted_foreground),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || pal().text_muted),
                                 ),
                         )
                 },
             ))
-            // === BOTTOM INPUT BAR ===
+            // === BOTTOM COMPOSER DOCK ===
             .child(
                 view()
                     .flex_col()
-                    .gap(px(4.0))
-                    .px(px(10.0))
-                    .pt(px(6.0))
-                    .pb(px(8.0))
+                    .gap(px(8.0))
+                    .px(px(16.0))
+                    .pt(px(10.0))
+                    .pb(px(10.0))
                     .border_t_1()
-                    .border_color(move || theme().border)
-                    .bg(move || theme().card)
+                    .border_color(move || pal().border)
+                    .bg(move || pal().surface)
                     .child(
                         view()
                             .flex_row()
                             .items_end()
-                            .gap(px(8.0))
+                            .gap(px(10.0))
                             .child(
                                 view()
                                     .flex_1()
-                                    .rounded(px(8.0))
+                                    .rounded(px(10.0))
                                     .border_1()
                                     .border_color(move || {
                                         if answering.get() {
-                                            theme().border
+                                            pal().border
                                         } else {
-                                            focus_accent().into()
+                                            pal().border_strong
                                         }
                                     })
-                                    .bg(move || theme().background)
-                                    .px(px(10.0))
+                                    .bg(move || pal().surface_subtle)
+                                    .px(px(12.0))
                                     .py(px(6.0))
                                     .child(
                                         input()
                                             .test_id("question-input")
                                             .flex_1()
-                                            .min_h(px(34.0))
+                                            .min_h(px(30.0))
                                             .max_h(px(120.0))
                                             .multiline(true)
                                             .submit_behavior(SubmitBehavior::Submit)
@@ -859,7 +900,7 @@ pub fn App() -> impl IntoElement {
                                                 "Ask a question across selected channels… (Enter to send, /new, /help)",
                                             )
                                             .text_size(px(14.0))
-                                            .text_color(move || theme().foreground)
+                                            .text_color(move || pal().text_primary)
                                             .on_change(move |val: &str| {
                                                 input_text.set(val.to_string());
                                             })
@@ -870,16 +911,19 @@ pub fn App() -> impl IntoElement {
                             )
                             .child(
                                 view()
-                                    .px(px(16.0))
-                                    .py(px(10.0))
-                                    .rounded(px(8.0))
+                                    .h(px(44.0))
+                                    .px(px(22.0))
+                                    .rounded(px(10.0))
+                                    .items_center()
+                                    .justify_center()
                                     .bg(move || {
                                         if answering.get() {
-                                            rgb(0xdc2626)
+                                            pal().danger
                                         } else {
-                                            focus_accent()
+                                            pal().accent
                                         }
                                     })
+                                    .hover(|s| s.opacity(0.9))
                                     .cursor_pointer()
                                     .on_press(move || {
                                         if answering.get() {
@@ -893,12 +937,12 @@ pub fn App() -> impl IntoElement {
                                             if answering.get() { "Stop" } else { "Ask" }
                                         })
                                         .text_size(px(13.5))
-                                        .font_weight(FontWeight::BOLD)
+                                        .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(white()),
                                     ),
                             ),
                     )
-                    // === FOOTER HINT BAR (MATCHING TUI) ===
+                    // === FOOTER HINT BAR ===
                     .child(
                         view()
                             .flex_row()
@@ -908,29 +952,37 @@ pub fn App() -> impl IntoElement {
                             .child(
                                 text(move || {
                                     if answering.get() {
-                                        "answering… (Esc or Stop to cancel)".to_string()
+                                        "Streaming responses… (Esc or Stop to cancel)".to_string()
                                     } else {
                                         "Enter send · Shift-Enter newline · Ctrl-O solo · Tab switch · ↑↓ history · /new · /help"
                                             .to_string()
                                     }
                                 })
                                 .text_size(px(11.5))
-                                .text_color(move || theme().muted_foreground),
+                                .text_color(move || pal().text_muted),
                             )
                             .child(
-                                text(move || {
-                                    let vis = visible_channels.get();
-                                    if solo_mode.get() {
-                                        format!(
-                                            "Solo: {}",
-                                            vis.first().map(|c| c.label()).unwrap_or("-")
-                                        )
-                                    } else {
-                                        format!("{} channels active", vis.len())
-                                    }
-                                })
-                                .text_size(px(11.5))
-                                .text_color(move || theme().muted_foreground),
+                                view()
+                                    .px(px(9.0))
+                                    .py(px(2.5))
+                                    .rounded(px(999.0))
+                                    .bg(move || pal().surface_recessed)
+                                    .child(
+                                        text(move || {
+                                            let vis = visible_channels.get();
+                                            if solo_mode.get() {
+                                                format!(
+                                                    "Solo: {}",
+                                                    vis.first().map(|c| c.label()).unwrap_or("-")
+                                                )
+                                            } else {
+                                                format!("{} channels active", vis.len())
+                                            }
+                                        })
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || pal().text_secondary),
+                                    ),
                             ),
                     ),
             )
@@ -950,33 +1002,35 @@ fn toolbar_btn(
 ) -> impl IntoElement {
     view()
         .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(6.0))
+        .py(px(5.5))
+        .rounded(px(7.0))
         .border_1()
         .border_color(move || {
             if active() {
-                focus_accent().into()
+                pal().accent
             } else {
-                theme().border
+                pal().border_subtle
             }
         })
         .bg(move || {
             if active() {
-                focus_accent().into()
+                pal().accent
             } else {
-                theme().background
+                pal().surface_subtle
             }
         })
+        .hover(|s| s.opacity(0.86))
         .cursor_pointer()
         .on_press(on_click)
         .child(
             text(label)
                 .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(move || {
                     if active() {
-                        white().into()
+                        rgb(0xffffff)
                     } else {
-                        theme().foreground
+                        pal().text_secondary
                     }
                 }),
         )
@@ -988,6 +1042,7 @@ fn channel_column_view(
     focused_channel: Signal<Channel>,
     solo_mode: Signal<bool>,
     copied_channel: Signal<Option<Channel>>,
+    input_text: Signal<String>,
     backend: Stored<BackendHandle>,
 ) -> impl IntoElement {
     let is_focused = move || focused_channel.get() == ch;
@@ -1001,104 +1056,166 @@ fn channel_column_view(
 
     view()
         .flex_1()
-        .min_w(px(220.0))
+        .min_w(px(230.0))
         .min_h(px(0.0))
         .flex_col()
-        .rounded(px(8.0))
+        .rounded(px(12.0))
         .border_1()
         .border_color(move || {
             if is_focused() {
-                focus_accent().into()
+                pal().accent_border
             } else {
-                theme().border
+                pal().border
             }
         })
-        .bg(move || theme().card)
+        .bg(move || pal().surface)
         .overflow_hidden()
         .on_press(move || {
             focused_channel.set(ch);
         })
+        // === SUBTLE TOP FOCUS ACCENT BAR ===
+        .child(
+            view()
+                .h(px(2.5))
+                .bg(move || {
+                    if is_focused() {
+                        pal().accent
+                    } else {
+                        pal().surface_subtle
+                    }
+                }),
+        )
         // === COLUMN HEADER ===
         .child(
             view()
                 .flex_row()
+                .flex_wrap()
                 .items_center()
                 .justify_between()
+                .gap(px(6.0))
                 .px(px(10.0))
-                .py(px(7.0))
+                .py(px(8.0))
                 .border_b_1()
-                .border_color(move || theme().border)
-                .bg(move || theme().background)
-                .child(
-                    view()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            view()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(move || {
-                                    if is_focused() {
-                                        focus_accent().into()
-                                    } else {
-                                        theme().muted
-                                    }
-                                })
-                                .child(
-                                    text(ch.label())
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(move || {
-                                            if is_focused() {
-                                                white().into()
-                                            } else {
-                                                theme().foreground
-                                            }
-                                        }),
-                                ),
-                        )
-                        .child(
-                            text(move || col_state().status_badge())
-                                .text_size(px(11.5))
-                                .text_color(move || status_color(col_state().status)),
-                        ),
-                )
+                .border_color(move || pal().border_subtle)
+                .bg(move || pal().surface_subtle)
+                // Left: channel name + compact status pill
                 .child(
                     view()
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
+                        .child(
+                            view()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(5.0))
+                                .px(px(7.0))
+                                .py(px(2.5))
+                                .rounded(px(6.0))
+                                .bg(move || {
+                                    if is_focused() {
+                                        pal().accent_soft
+                                    } else {
+                                        pal().surface_recessed
+                                    }
+                                })
+                                .child(
+                                    view()
+                                        .w(px(6.0))
+                                        .h(px(6.0))
+                                        .rounded(px(999.0))
+                                        .bg(move || pal().login_dot(col_state().login_state)),
+                                )
+                                .child(
+                                    text(ch.label())
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(move || {
+                                            if is_focused() {
+                                                pal().accent_text
+                                            } else {
+                                                pal().text_primary
+                                            }
+                                        }),
+                                ),
+                        )
                         .child(when(
-                            move || col_state().login_state == LoginState::NeedsLogin,
+                            move || col_state().status != ColumnStatus::Idle,
                             move || {
                                 view()
                                     .px(px(6.0))
                                     .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(rgb(0xdc2626))
+                                    .rounded(px(999.0))
+                                    .bg(move || pal().status_bg(col_state().status))
+                                    .child(
+                                        text(move || col_state().status_badge())
+                                            .text_size(px(10.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(move || {
+                                                pal().status_text(col_state().status)
+                                            }),
+                                    )
+                            },
+                        )),
+                )
+                // Right: card actions
+                .child(
+                    view()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .child(when(
+                            move || col_state().login_state == LoginState::NeedsLogin,
+                            move || {
+                                view()
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
+                                    .bg(move || pal().danger)
+                                    .hover(|s| s.opacity(0.88))
                                     .cursor_pointer()
                                     .on_press(move || {
                                         backend.with(|b| b.send(BackendCmd::Login(ch)));
                                     })
-                                    .child(text("Login").text_size(px(11.0)).text_color(white()))
+                                    .child(
+                                        text("Login")
+                                            .text_size(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(white()),
+                                    )
                             },
                         ))
                         .child(when(
                             move || col_state().latest_markdown().is_some(),
                             move || {
+                                let is_copied = move || copied_channel.get() == Some(ch);
                                 view()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
+                                    .px(px(7.0))
+                                    .py(px(3.0))
+                                    .rounded(px(6.0))
                                     .border_1()
-                                    .border_color(move || theme().border)
+                                    .border_color(move || {
+                                        if is_copied() {
+                                            pal().success
+                                        } else {
+                                            pal().border
+                                        }
+                                    })
+                                    .bg(move || {
+                                        if is_copied() {
+                                            pal().success_soft
+                                        } else {
+                                            pal().surface
+                                        }
+                                    })
+                                    .hover(|s| s.opacity(0.85))
                                     .cursor_pointer()
                                     .on_press(move || {
                                         if let Some(md) = col_state().latest_markdown() {
                                             let text = split_follow_up_prompts(md).0;
-                                            spawn(async move { let _ = set_clipboard_text(&text).await; });
+                                            spawn(async move {
+                                                let _ = set_clipboard_text(&text).await;
+                                            });
                                             copied_channel.set(Some(ch));
                                             set_timeout(Duration::from_millis(1500), move || {
                                                 if copied_channel.get() == Some(ch) {
@@ -1109,24 +1226,29 @@ fn channel_column_view(
                                     })
                                     .child(
                                         text(move || {
-                                            if copied_channel.get() == Some(ch) {
-                                                "Copied"
-                                            } else {
-                                                "Copy"
-                                            }
+                                            if is_copied() { "Copied" } else { "Copy" }
                                         })
                                         .text_size(px(11.0))
-                                        .text_color(move || theme().muted_foreground),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || {
+                                            if is_copied() {
+                                                pal().success
+                                            } else {
+                                                pal().text_secondary
+                                            }
+                                        }),
                                     )
                             },
                         ))
                         .child(
                             view()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
+                                .px(px(7.0))
+                                .py(px(3.0))
+                                .rounded(px(6.0))
                                 .border_1()
-                                .border_color(move || theme().border)
+                                .border_color(move || pal().border)
+                                .bg(move || pal().surface)
+                                .hover(|s| s.opacity(0.85))
                                 .cursor_pointer()
                                 .on_press(move || {
                                     focused_channel.set(ch);
@@ -1135,75 +1257,93 @@ fn channel_column_view(
                                 .child(
                                     text(move || if solo_mode.get() { "All" } else { "Solo" })
                                         .text_size(px(11.0))
-                                        .text_color(move || theme().muted_foreground),
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(move || pal().text_secondary),
                                 ),
                         ),
                 ),
         )
+        // === EMPTY STATE (VERTICALLY CENTERED) ===
+        .child(when(
+            move || col_state().turns.is_empty(),
+            move || {
+                view()
+                    .flex_1()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .px(px(24.0))
+                    .py(px(32.0))
+                    .child(
+                        view()
+                            .w(px(36.0))
+                            .h(px(36.0))
+                            .rounded(px(999.0))
+                            .items_center()
+                            .justify_center()
+                            .bg(move || pal().login_soft(col_state().login_state))
+                            .child(
+                                view()
+                                    .w(px(10.0))
+                                    .h(px(10.0))
+                                    .rounded(px(999.0))
+                                    .bg(move || pal().login_dot(col_state().login_state)),
+                            ),
+                    )
+                    .child(
+                        text(format!("{} · Ready", ch.label()))
+                            .text_size(px(14.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(move || pal().text_primary),
+                    )
+                    .child(
+                        text(move || match col_state().login_state {
+                            LoginState::NoLoginNeeded => {
+                                "No login required — ask anything below."
+                            }
+                            LoginState::LoggedIn => "Session ready — multi-turn enabled.",
+                            LoginState::Guest => {
+                                "Guest mode active (optional login in Logins)."
+                            }
+                            LoginState::NeedsLogin => {
+                                "Login required — click Login above or run pask login."
+                            }
+                        })
+                        .text_size(px(12.5))
+                        .text_color(move || pal().text_muted),
+                    )
+            },
+        ))
         // === SCROLLABLE ANSWER BODY ===
-        .child(
-            scroll()
-                .flex_1()
-                .min_h(px(0.0))
-                .child(
+        .child(when(
+            move || !col_state().turns.is_empty(),
+            move || {
+                scroll().flex_1().min_h(px(0.0)).child(
                     view()
                         .flex_col()
-                        .gap(px(12.0))
-                        .p(px(12.0))
-                        .child(when(
-                            move || col_state().turns.is_empty(),
-                            move || {
-                                view()
-                                    .flex_col()
-                                    .gap(px(6.0))
-                                    .py(px(24.0))
-                                    .items_center()
-                                    .child(
-                                        text(format!("{} · Ready", ch.label()))
-                                            .text_size(px(14.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(move || theme().muted_foreground),
-                                    )
-                                    .child(
-                                        text(move || {
-                                            match col_state().login_state {
-                                                LoginState::NoLoginNeeded => {
-                                                    "No login required — ask anything below."
-                                                }
-                                                LoginState::LoggedIn => {
-                                                    "Session ready — multi-turn enabled."
-                                                }
-                                                LoginState::Guest => {
-                                                    "Guest mode active (optional login in Logins)."
-                                                }
-                                                LoginState::NeedsLogin => {
-                                                    "Login required — click Login above or run pask login."
-                                                }
-                                            }
-                                        })
-                                        .text_size(px(12.0))
-                                        .text_color(move || theme().muted_foreground),
-                                    )
-                            },
-                        ))
+                        .gap(px(16.0))
+                        .px(px(16.0))
+                        .py(px(14.0))
                         .child(each(
                             move || col_state().turns,
                             |t| t.id,
                             move |turn_sig, _| {
-                                let is_streaming = move || col_state().status == ColumnStatus::Answering;
+                                let is_streaming =
+                                    move || col_state().status == ColumnStatus::Answering;
                                 view()
                                     .flex_col()
-                                    .gap(px(8.0))
-                                    // Question band across the column (matching TUI)
+                                    .gap(px(10.0))
+                                    // Question header band
                                     .child(
                                         view()
-                                            .px(px(10.0))
-                                            .py(px(6.0))
-                                            .rounded(px(6.0))
-                                            .bg(move || theme().muted)
+                                            .px(px(12.0))
+                                            .py(px(8.0))
+                                            .rounded(px(8.0))
+                                            .border_1()
+                                            .border_color(move || pal().border_subtle)
+                                            .bg(move || pal().surface_recessed)
                                             .child(
-                                                // Inline Markdown, so `code` and **bold** in the
-                                                // question render instead of showing their markers.
                                                 text_view()
                                                     .markdown(move || {
                                                         Some(SharedString::from(question_markdown(
@@ -1211,8 +1351,8 @@ fn channel_column_view(
                                                         )))
                                                     })
                                                     .text_size(px(13.0))
-                                                    .font_weight(FontWeight::BOLD)
-                                                    .text_color(move || theme().foreground),
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(move || pal().text_primary),
                                             ),
                                     )
                                     // Markdown answer body
@@ -1225,8 +1365,9 @@ fn channel_column_view(
                                         move || {
                                             text_view()
                                                 .markdown(move || {
-                                                    let (body, _) =
-                                                        split_follow_up_prompts(&turn_sig.get().markdown);
+                                                    let (body, _) = split_follow_up_prompts(
+                                                        &turn_sig.get().markdown,
+                                                    );
                                                     Some(SharedString::from(body))
                                                 })
                                                 .options(move || MarkdownOptions {
@@ -1245,9 +1386,17 @@ fn channel_column_view(
                                                 && is_streaming()
                                         },
                                         move || {
-                                            text("Thinking…")
-                                                .text_size(px(12.5))
-                                                .text_color(move || theme().muted_foreground)
+                                            view()
+                                                .px(px(10.0))
+                                                .py(px(6.0))
+                                                .rounded(px(8.0))
+                                                .bg(move || pal().accent_soft)
+                                                .child(
+                                                    text("Thinking…")
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || pal().accent_text),
+                                                )
                                         },
                                     ))
                                     // Error box
@@ -1255,18 +1404,12 @@ fn channel_column_view(
                                         move || turn_sig.get().error.is_some(),
                                         move || {
                                             view()
-                                                .px(px(10.0))
-                                                .py(px(8.0))
-                                                .rounded(px(6.0))
+                                                .px(px(12.0))
+                                                .py(px(9.0))
+                                                .rounded(px(8.0))
                                                 .border_1()
-                                                .border_color(rgb(0xdc2626))
-                                                .bg(move || {
-                                                    if dark() {
-                                                        rgba(0xdc262626)
-                                                    } else {
-                                                        rgb(0xfef2f2)
-                                                    }
-                                                })
+                                                .border_color(move || pal().danger_border)
+                                                .bg(move || pal().danger_soft)
                                                 .child(
                                                     text(move || {
                                                         turn_sig
@@ -1275,41 +1418,84 @@ fn channel_column_view(
                                                             .unwrap_or_default()
                                                     })
                                                     .text_size(px(12.5))
-                                                    .text_color(rgb(0xdc2626)),
+                                                    .text_color(move || pal().danger),
                                                 )
                                         },
                                     ))
-                                    // Related follow-ups
+                                    // Clickable related follow-up prompt chips
                                     .child(when(
                                         move || {
                                             let t = turn_sig.get();
-                                            !merge_related(&t.related, split_follow_up_prompts(&t.markdown).1)
-                                                .is_empty()
+                                            !merge_related(
+                                                &t.related,
+                                                split_follow_up_prompts(&t.markdown).1,
+                                            )
+                                            .is_empty()
                                         },
                                         move || {
                                             view()
-                                                .pt(px(4.0))
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .pt(px(10.0))
                                                 .border_t_1()
-                                                .border_color(move || theme().border)
+                                                .border_color(move || pal().border_subtle)
                                                 .child(
-                                                    text(move || {
-                                                            let t = turn_sig.get();
-                                                            format!(
-                                                                "相关问题: {}",
+                                                    text("相关问题")
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(move || pal().text_muted),
+                                                )
+                                                .child(
+                                                    view().flex_row().flex_wrap().gap(px(6.0)).child(
+                                                        each(
+                                                            move || {
+                                                                let t = turn_sig.get();
                                                                 merge_related(
                                                                     &t.related,
-                                                                    split_follow_up_prompts(&t.markdown).1
+                                                                    split_follow_up_prompts(
+                                                                        &t.markdown,
+                                                                    )
+                                                                    .1,
                                                                 )
-                                                                .join(" · ")
-                                                            )
-                                                    })
-                                                    .text_size(px(11.5))
-                                                    .text_color(move || theme().muted_foreground),
+                                                            },
+                                                            |s| s.clone(),
+                                                            move |prompt_sig, _| {
+                                                                view()
+                                                                    .px(px(10.0))
+                                                                    .py(px(4.5))
+                                                                    .rounded(px(999.0))
+                                                                    .border_1()
+                                                                    .border_color(move || {
+                                                                        pal().border_subtle
+                                                                    })
+                                                                    .bg(move || {
+                                                                        pal().surface_recessed
+                                                                    })
+                                                                    .hover(|s| s.opacity(0.82))
+                                                                    .cursor_pointer()
+                                                                    .on_press(move || {
+                                                                        input_text.set(
+                                                                            prompt_sig.get(),
+                                                                        );
+                                                                    })
+                                                                    .child(
+                                                                        text(move || {
+                                                                            prompt_sig.get()
+                                                                        })
+                                                                        .text_size(px(11.5))
+                                                                        .text_color(move || {
+                                                                            pal().text_secondary
+                                                                        }),
+                                                                    )
+                                                            },
+                                                        ),
+                                                    ),
                                                 )
                                         },
                                     ))
                             },
                         )),
-                ),
-        )
+                )
+            },
+        ))
 }
