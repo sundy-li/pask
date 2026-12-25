@@ -109,6 +109,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: pask
+      - name: Install GTK 4 development files (nsh builds the host crate first)
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
