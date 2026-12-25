@@ -1772,6 +1772,7 @@ dependencies = [
  "http",
  "http-body",
  "httparse",
+ "httpdate",
  "itoa",
  "pin-project-lite",
  "smallvec",
@@ -3124,6 +3125,8 @@ dependencies = [
  "clap",
  "crossterm",
  "futures-util",
+ "getrandom 0.2.17",
+ "getrandom 0.4.4",
  "hex",
  "md-5",
  "rand 0.8.8",
@@ -3146,8 +3149,12 @@ dependencies = [
 name = "pask-gui"
 version = "0.1.0"
 dependencies = [
+ "bytes",
  "env_logger",
  "futures-util",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
  "jni 0.21.1",
  "ndk-context",
  "nsh-base",

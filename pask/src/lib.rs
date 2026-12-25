@@ -1,32 +1,55 @@
+#[cfg(not(target_arch = "wasm32"))]
 pub mod chatglm;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod chatgpt;
 pub mod config;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod doubao;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod gemini;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod kagi;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod kimi;
 pub mod login;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod markdown;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod metaso;
 pub mod output;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod syntax;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod tui;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod yuanbao;
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::future::Future;
+#[cfg(not(target_arch = "wasm32"))]
 use std::pin::Pin;
 
+#[cfg(not(target_arch = "wasm32"))]
 use anyhow::{Context, Result};
 use clap::ValueEnum;
+#[cfg(not(target_arch = "wasm32"))]
 use futures_util::stream::FuturesUnordered;
 
+#[cfg(not(target_arch = "wasm32"))]
 use chatglm::Chatglm;
+#[cfg(not(target_arch = "wasm32"))]
 use chatgpt::Chatgpt;
+#[cfg(not(target_arch = "wasm32"))]
 use doubao::Doubao;
+#[cfg(not(target_arch = "wasm32"))]
 use gemini::Gemini;
+#[cfg(not(target_arch = "wasm32"))]
 use kagi::Kagi;
+#[cfg(not(target_arch = "wasm32"))]
 use kimi::Kimi;
+#[cfg(not(target_arch = "wasm32"))]
 use metaso::Metaso;
+#[cfg(not(target_arch = "wasm32"))]
 use yuanbao::Yuanbao;
 
 pub const USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 \
@@ -150,8 +173,10 @@ pub fn channel_login_status(ch: Channel, cfg: &config::Config) -> LoginState {
     if ch.requires_login() { LoginState::NeedsLogin } else { LoginState::Guest }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub type Pending<'a> = Pin<Box<dyn Future<Output = (Channel, Result<Answer>)> + 'a>>;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Connects one channel into `clients`.
 pub async fn connect_channel(
     clients: &mut Clients,
@@ -222,6 +247,7 @@ pub async fn connect_channel(
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The connected channels of a run; `None` for channels not asked.
 #[derive(Default)]
 pub struct Clients {
@@ -237,6 +263,7 @@ pub struct Clients {
     pub failed: Vec<(Channel, String)>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Clients {
     /// Whether `ch` is currently connected.
     pub fn is_connected(&self, ch: Channel) -> bool {
@@ -381,6 +408,7 @@ impl Clients {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -72,3 +72,50 @@ PASK_GUI_MOCK=1 nsh test
   nsh package --target macos --sign -
   # result: pask/gui/.nsh/out/pask.app  (use --arch universal for Apple silicon + Intel)
   ```
+
+## Web (NSH web target)
+
+`nsh package --target web` builds `pask-gui` as a static site in `.nsh/out/Pask/`
+(`index.html` plus content-hashed files). The app's Rust crate is compiled to
+WebAssembly (`wasm32-unknown-unknown`) and rendered as HTML/CSS by NSH's web runtime.
+The build needs `rustup target add wasm32-unknown-unknown` and `clang`; the `web`
+runtime component is downloaded by `nsh` on first use.
+
+```bash
+cd pask/gui
+nsh package --target web                 # .nsh/out/Pask/
+nsh run --target web                     # dev server with hot reload, http://127.0.0.1:8790/
+
+# Serve the site together with the channel backend:
+cargo build --release -p pask-gui --bin pask-web
+../../target/release/pask-web --dir .nsh/out/Pask --port 8787
+# open http://127.0.0.1:8787/
+```
+
+### Why the web build needs `pask-web`
+
+The browser cannot run `pask`'s channel clients directly:
+
+- Requests from a page to so.qq.com, metaso.cn, chatglm.cn, kimi.com, chatgpt.com,
+  gemini.google.com and doubao.com are cross-origin, and those sites do not send
+  CORS headers allowing another origin, so the browser blocks them.
+- The channel protocols authenticate with `Cookie` headers and a desktop
+  `User-Agent`; browsers refuse to let page code set those headers, and cookies are
+  only sent to the page's own origin.
+- Saved logins live in `~/.config/pask` on disk, and `pask login` drives a local browser.
+
+`pask-web` serves the static site and a same-origin JSON API (`/api/health`,
+`/api/login-status`, `/api/ask`, `/api/stop`, `/api/reset`, `/api/login`,
+`/api/logout`). It runs the same Rust channel clients as the desktop GUI, with the
+logins saved by `pask login` on the machine where `pask-web` runs. `/api/login`
+opens that machine's login browser. It listens on `127.0.0.1` by default; pass
+`--host 0.0.0.0` only on a trusted network, because anyone who can reach it can use
+those saved logins.
+
+If the site is served by a plain static host (no `pask-web`), `/api/health` is
+missing and the web app falls back to demo answers (the same mock streaming
+responses as `PASK_GUI_MOCK=1`), so the UI can still be tried.
+
+On the web, answers arrive when the whole response is complete: NSH's `fetch`
+delivers the full body, so the text appears at once rather than token by token. The
+`first Xs · total Ys` badges still show the timings recorded by the server.

@@ -8,6 +8,10 @@
 //! - Anchored bottom composer with aligned primary Ask/Stop CTA and clear keyboard hints
 
 pub mod android_cookies;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod backend;
+#[cfg(target_arch = "wasm32")]
+#[path = "backend_web.rs"]
 pub mod backend;
 pub mod mobile;
 pub mod palette;
@@ -15,7 +19,8 @@ pub mod state;
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+use nsh_core::time::Instant;
 
 use nsh_base::input;
 use nsh_base::text_view::{MarkdownOptions, TextViewLinks, text_view};

@@ -132,7 +132,15 @@ pub fn dir() -> PathBuf {
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(home).join(".config").join("pask");
     }
-    std::env::temp_dir().join("pask")
+    // wasm32-unknown-unknown has no filesystem: `temp_dir` panics there.
+    #[cfg(target_arch = "wasm32")]
+    {
+        PathBuf::from("/pask")
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        std::env::temp_dir().join("pask")
+    }
 }
 
 /// Loads the config file. `flag` is the `--config` value. Returns the path that was read.
@@ -196,9 +204,21 @@ fn clean_cookie(s: &str, name: &str) -> String {
         .unwrap_or_default()
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn new_metaso_tid() -> String {
+    crate::metaso::new_tid()
+}
+
+/// The browser cannot keep pask's visitor file; a fresh id per page is fine for the
+/// web build, which does not call 秘塔 directly.
+#[cfg(target_arch = "wasm32")]
+fn new_metaso_tid() -> String {
+    uuid::Uuid::new_v4().to_string()
+}
+
 /// pask's 秘塔 visitor id, kept in `metaso_tid` the way the page keeps its `tid` cookie.
 pub fn metaso_tid() -> Result<String> {
-    visitor_id("metaso_tid", crate::metaso::new_tid)
+    visitor_id("metaso_tid", new_metaso_tid)
 }
 
 /// A visitor id kept in `name` in the config directory: read it, or create it with `new`

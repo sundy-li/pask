@@ -7,13 +7,23 @@
 //! `sessions/<channel>.json`, and closes the window. The profile keeps the login, so a
 //! later `pask login` for an expired session often finishes without typing anything.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::Result;
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::{Context, anyhow, bail};
+#[cfg(not(target_arch = "wasm32"))]
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
+use serde_json::json;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::Channel;
@@ -260,6 +270,7 @@ pub fn hint(ch: Channel) -> String {
 
 /// Runs `pask login <ch>`. `flag` is `--browser` (a name or a path), `configured` is
 /// `[browser] path`.
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn login(ch: Channel, flag: Option<&str>, configured: Option<&Path>) -> Result<()> {
     let Some(site) = site(ch) else {
         bail!("{} needs no login", ch.label());
@@ -333,6 +344,7 @@ pub fn logout(ch: Channel) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn wait_for_login(w: &mut Window, site: &Site, wait: Duration) -> Result<Session> {
     let deadline = Instant::now() + wait;
     loop {
@@ -362,6 +374,7 @@ async fn wait_for_login(w: &mut Window, site: &Site, wait: Duration) -> Result<S
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Opens `site.url` in a window without the DevTools port and waits until the user quits
 /// the browser or presses Enter; then stops the browser cleanly so the profile has the
 /// login on disk.
@@ -412,6 +425,7 @@ async fn plain_login(exe: &Path, profile: &Path, ch: Channel, site: &Site) -> Re
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Browsers `pask login` can drive: name, macOS bundle id, app path, Linux command names.
 /// ego lite is Chromium-based and takes the same `--user-data-dir` and
 /// `--remote-debugging-port` flags.
@@ -422,6 +436,7 @@ const BROWSERS: [(&str, &str, &str, &[&str]); 4] = [
     ("ego", "com.citrolabs.ego.lite", "ego lite.app/Contents/MacOS/ego lite", &[]),
 ];
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The browser to open, the first of: `--browser` (a name from [`BROWSERS`] or a path),
 /// `[browser] path`, the system default browser when it is one of [`BROWSERS`], and the
 /// first of [`BROWSERS`] installed.
@@ -454,6 +469,7 @@ fn find_browser(flag: Option<&str>, configured: Option<&Path>) -> Result<PathBuf
         .ok_or_else(|| anyhow!("no Chrome, Edge, Chromium or ego lite found; pass --browser or set [browser] path"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn installed(b: &(&str, &str, &str, &[&str])) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     for base in [PathBuf::from("/Applications"), home.join("Applications")] {
@@ -466,6 +482,7 @@ fn installed(b: &(&str, &str, &str, &[&str])) -> Option<PathBuf> {
     std::env::split_paths(&path).flat_map(|d| b.3.iter().map(move |n| d.join(n))).find(|p| p.is_file())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The bundle id of the macOS default browser (the `https` handler), lowercased.
 fn default_browser_id() -> Option<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
@@ -474,6 +491,7 @@ fn default_browser_id() -> Option<String> {
     https_handler(&serde_json::from_slice(&out.stdout).ok()?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn https_handler(launch_services: &Value) -> Option<String> {
     launch_services["LSHandlers"]
         .as_array()?
@@ -483,6 +501,7 @@ fn https_handler(launch_services: &Value) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// pask's profile directory for `exe`. Chrome keeps the original `browser`; other browsers
 /// get their own, since Chrome and Edge must not share a profile.
 fn profile_dir(exe: &Path) -> String {
@@ -497,6 +516,7 @@ fn profile_dir(exe: &Path) -> String {
     if name == "chrome" { "browser".into() } else { format!("browser-{name}") }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A browser process with pask's profile, and a CDP connection to it.
 struct Window {
     /// `None` when pask attached to a browser started by an earlier `pask login`.
@@ -504,6 +524,7 @@ struct Window {
     cdp: Cdp,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Window {
     /// Attaches to the pask browser already running on `profile`, if any, and opens `url`
     /// in it. A login that failed earlier may have left it open, logged in.
@@ -579,8 +600,10 @@ impl Window {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A minimal CDP client: one request at a time, events ignored.
 #[derive(Default)]
 struct Cdp {
@@ -591,6 +614,7 @@ struct Cdp {
     sessions: Vec<(String, String)>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Cdp {
     async fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
         if self.ws.is_none() {
@@ -689,6 +713,7 @@ impl Cdp {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The browser websocket URL from a `DevToolsActivePort` file (port, then path).
 fn devtools_url(port_file: &str) -> Option<String> {
     let (port, path) = port_file.split_once('\n')?;
@@ -696,6 +721,7 @@ fn devtools_url(port_file: &str) -> Option<String> {
     (!port.is_empty() && path.starts_with('/')).then(|| format!("ws://127.0.0.1:{port}{path}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Name/value pairs of the cookies in a `Storage.getCookies` result that belong to `domain`.
 fn cookies_for(cookies: &Value, domain: &str) -> Vec<(String, String)> {
     cookies
