@@ -16,6 +16,7 @@ pub mod backend;
 pub mod backend;
 pub mod mobile;
 pub mod palette;
+pub mod sse;
 pub mod state;
 
 use std::collections::HashMap;

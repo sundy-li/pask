@@ -3179,6 +3179,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "jni 0.21.1",
+ "js-sys",
  "ndk-context",
  "nsh-base",
  "nsh-core",
@@ -3188,6 +3189,9 @@ dependencies = [
  "pask-cli",
  "serde_json",
  "tokio",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
 ]
 
 [[package]]

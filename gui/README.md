@@ -105,7 +105,7 @@ The browser cannot run `pask`'s channel clients directly:
 - Saved logins live in `~/.config/pask` on disk, and `pask login` drives a local browser.
 
 `pask-web` serves the static site and a same-origin JSON API (`/api/health`,
-`/api/login-status`, `/api/ask`, `/api/stop`, `/api/reset`, `/api/login`,
+`/api/login-status`, `/api/ask`, `/api/ask/stream`, `/api/stop`, `/api/reset`, `/api/login`,
 `/api/logout`). It runs the same Rust channel clients as the desktop GUI, with the
 logins saved by `pask login` on the machine where `pask-web` runs. `/api/login`
 opens that machine's login browser. It listens on `127.0.0.1` by default; pass
@@ -116,6 +116,12 @@ If the site is served by a plain static host (no `pask-web`), `/api/health` is
 missing and the web app falls back to demo answers (the same mock streaming
 responses as `PASK_GUI_MOCK=1`), so the UI can still be tried.
 
-On the web, answers arrive when the whole response is complete: NSH's `fetch`
-delivers the full body, so the text appears at once rather than token by token. The
-`first Xs · total Ys` badges still show the timings recorded by the server.
+Answers stream incrementally on the web too: the page sends `POST /api/ask/stream`
+and reads the `text/event-stream` response with `fetch` + `ReadableStream`, so each
+delta shows up in its column as the channel produces it, as on the desktop. Every SSE
+`data:` line carries the same JSON event as one line of the NDJSON `POST /api/ask`
+response (`delta`, `done`, `stopped`, `turn_done`), which stays available for
+clients that want the whole turn at once. Stop, Reset or closing the tab aborts the
+request (`AbortController`); the server notices the closed connection and drops the
+in-flight channel tasks. A `pask-web` from before `/api/ask/stream` still works: the
+page falls back to `/api/ask`.

@@ -3,8 +3,12 @@
 //! A browser page cannot run `pask`'s channel clients: they need raw sockets, the
 //! `Cookie`/`User-Agent` headers browsers refuse to let a page set, saved sessions in
 //! `~/.config/pask`, and the third-party sites do not allow cross-origin requests. So the
-//! web build talks to a same-origin `pask-web` server (`pask-gui/src/bin/pask-web.rs`),
-//! which runs the real channel clients and streams their events back as NDJSON.
+//! web build talks to a same-origin `pask-web` server (`gui/src/bin/pask-web.rs`),
+//! which runs the real channel clients and streams their events back as server-sent
+//! events (`POST /api/ask/stream`). The page reads that response incrementally with
+//! `fetch` + `ReadableStream`, so each delta reaches the UI as soon as it arrives;
+//! Stop and Reset abort the request with an `AbortController`, which also tells the
+//! server to drop the in-flight channel tasks.
 //!
 //! When the page is served without that server (a plain static host, or `?mock=1` in the
 //! address), `GET /api/health` fails and the backend answers with the same mock streaming
@@ -97,6 +101,8 @@ struct Shared {
     /// Incremented per turn so a late response of a stopped turn is dropped.
     turn: Cell<u64>,
     mock_turns: RefCell<HashMap<Channel, usize>>,
+    /// Aborts the streaming request of the running turn, if any.
+    abort: RefCell<Option<stream::Abort>>,
 }
 
 /// Starts the web backend on the page thread and returns a handle + event receiver.
@@ -108,6 +114,7 @@ pub fn spawn_backend() -> (BackendHandle, mpsc::UnboundedReceiver<BackendEvent>)
         cancel: Cell::new(false),
         turn: Cell::new(0),
         mock_turns: RefCell::new(HashMap::new()),
+        abort: RefCell::new(None),
     });
     spawn(worker_loop(cmd_rx, ev_tx, shared));
     (BackendHandle { tx: cmd_tx }, ev_rx)
@@ -235,6 +242,7 @@ async fn worker_loop(
             BackendCmd::RefreshLogin => refresh_login(&shared, &ev_tx).await,
             BackendCmd::Reset => {
                 shared.cancel.set(true);
+                stream::abort_current(&shared);
                 shared.turn.set(shared.turn.get() + 1);
                 shared.mock_turns.borrow_mut().clear();
                 if shared.mode.get() == Mode::Server {
@@ -243,6 +251,7 @@ async fn worker_loop(
             }
             BackendCmd::Stop => {
                 shared.cancel.set(true);
+                stream::abort_current(&shared);
                 if shared.mode.get() == Mode::Server {
                     let _ = post_json("stop", &json!({})).await;
                 }
@@ -292,13 +301,97 @@ async fn worker_loop(
     }
 }
 
-/// Asks the `pask-web` server. The response is NDJSON; NSH's `fetch` delivers the whole
-/// body once it is complete, so the events are replayed in order with their recorded
-/// timings, which keeps the per-channel "first Xs · total Ys" badges accurate.
+/// One event line from `pask-web` (NDJSON line or SSE `data:` payload) as a UI event.
+fn event_from_json(v: &Value) -> Option<(Option<Channel>, BackendEvent)> {
+    let ch = v["channel"].as_str().and_then(parse_channel);
+    match (v["type"].as_str().unwrap_or(""), ch) {
+        ("delta", Some(ch)) => Some((
+            Some(ch),
+            BackendEvent::Delta {
+                channel: ch,
+                delta: v["delta"].as_str().unwrap_or("").to_string(),
+                first_ms: v["first_ms"].as_u64(),
+            },
+        )),
+        ("done", Some(ch)) => {
+            let answer = if let Some(err) = v["error"].as_str() {
+                Err(err.to_string())
+            } else {
+                Ok(Answer {
+                    text: v["text"].as_str().unwrap_or("").to_string(),
+                    related: v["related"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|r| r.as_str().map(str::to_string))
+                        .collect(),
+                    sources: v["sources"].as_str().map(str::to_string),
+                })
+            };
+            Some((
+                Some(ch),
+                BackendEvent::ChannelDone {
+                    channel: ch,
+                    answer,
+                    first_ms: v["first_ms"].as_u64(),
+                    total_ms: v["total_ms"].as_u64().unwrap_or(0),
+                },
+            ))
+        }
+        ("stopped", Some(ch)) => Some((
+            Some(ch),
+            BackendEvent::ChannelStopped {
+                channel: ch,
+                total_ms: v["total_ms"].as_u64().unwrap_or(0),
+            },
+        )),
+        ("turn_done", _) => Some((None, BackendEvent::TurnDone)),
+        _ => None,
+    }
+}
+
+/// Forwards one parsed event to the UI; records channels that finished or stopped.
+fn deliver(
+    data: &str,
+    finished: &mut Vec<Channel>,
+    ev_tx: &mpsc::UnboundedSender<BackendEvent>,
+) {
+    let Ok(v) = serde_json::from_str::<Value>(data) else {
+        return;
+    };
+    if let Some((ch, ev)) = event_from_json(&v) {
+        if let Some(ch) = ch
+            && matches!(
+                ev,
+                BackendEvent::ChannelDone { .. } | BackendEvent::ChannelStopped { .. }
+            )
+        {
+            finished.push(ch);
+        }
+        // The caller sends TurnDone itself once the turn is wrapped up.
+        if !matches!(ev, BackendEvent::TurnDone) {
+            let _ = ev_tx.send(ev);
+        }
+    }
+}
+
+/// How a server turn ended.
+enum TurnEnd {
+    /// The stream ended (normally, or the connection broke mid-turn).
+    Ended,
+    /// Stop or Reset ended the turn.
+    Stopped,
+    /// `/api/ask/stream` is not available: an older `pask-web`.
+    NoStreamEndpoint,
+    /// The request failed before any event arrived.
+    Failed(String),
+}
+
+/// Asks the `pask-web` server and forwards its events to the UI as they stream in.
 async fn run_server_turn(
     question: &str,
     channels: &[Channel],
-    shared: &Shared,
+    shared: &Rc<Shared>,
     turn: u64,
     cmd_rx: &mut mpsc::UnboundedReceiver<BackendCmd>,
     ev_tx: &mpsc::UnboundedSender<BackendEvent>,
@@ -308,7 +401,81 @@ async fn run_server_turn(
         "channels": channels.iter().map(|c| c.id()).collect::<Vec<_>>(),
     });
     let started = Instant::now();
-    let request = post_json("ask", &body);
+    let mut finished: Vec<Channel> = Vec::new();
+    let end = stream::run(shared, turn, &body, cmd_rx, |data| {
+        deliver(data, &mut finished, ev_tx)
+    })
+    .await;
+    *shared.abort.borrow_mut() = None;
+    let total_ms = started.elapsed().as_millis() as u64;
+    match end {
+        TurnEnd::Stopped => {
+            for &ch in channels {
+                if !finished.contains(&ch) {
+                    let _ = ev_tx.send(BackendEvent::ChannelStopped {
+                        channel: ch,
+                        total_ms,
+                    });
+                }
+            }
+        }
+        TurnEnd::Ended => {
+            for &ch in channels {
+                if !finished.contains(&ch) {
+                    let _ = ev_tx.send(BackendEvent::ChannelDone {
+                        channel: ch,
+                        answer: Err("服务端没有返回该渠道的结果".into()),
+                        first_ms: None,
+                        total_ms,
+                    });
+                }
+            }
+        }
+        TurnEnd::NoStreamEndpoint => {
+            run_legacy_turn(&body, channels, shared, turn, cmd_rx, ev_tx).await;
+            return;
+        }
+        TurnEnd::Failed(e) => {
+            // The server answered /api/health earlier but the stream request failed:
+            // if the server went away, fall back to the demo answers.
+            if detect_mode_again().await == Mode::Mock {
+                shared.mode.set(Mode::Mock);
+                run_mock_turn(question, channels, shared, cmd_rx, ev_tx).await;
+                return;
+            }
+            for &ch in channels {
+                let _ = ev_tx.send(BackendEvent::ChannelDone {
+                    channel: ch,
+                    answer: Err(format!("pask-web 请求失败：{e}")),
+                    first_ms: None,
+                    total_ms,
+                });
+            }
+        }
+    }
+    let _ = ev_tx.send(BackendEvent::TurnDone);
+}
+
+/// Re-checks `/api/health` without touching the cached mode.
+async fn detect_mode_again() -> Mode {
+    match get_json("health").await {
+        Ok(v) if v["server"].as_str() == Some("pask-web") => Mode::Server,
+        _ => Mode::Mock,
+    }
+}
+
+/// Fallback for a `pask-web` older than `/api/ask/stream`: the NDJSON `/api/ask`
+/// response, which NSH's `fetch` delivers whole, replayed in order.
+async fn run_legacy_turn(
+    body: &Value,
+    channels: &[Channel],
+    shared: &Shared,
+    turn: u64,
+    cmd_rx: &mut mpsc::UnboundedReceiver<BackendCmd>,
+    ev_tx: &mpsc::UnboundedSender<BackendEvent>,
+) {
+    let started = Instant::now();
+    let request = post_json("ask", body);
     tokio::pin!(request);
     let result = loop {
         tokio::select! {
@@ -321,10 +488,7 @@ async fn run_server_turn(
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(BackendCmd::Stop | BackendCmd::Reset) | None => break None,
-                    Some(other) => {
-                        // Commands that arrive mid-turn are rare; handle the simple ones.
-                        if let BackendCmd::RefreshLogin = other {}
-                    }
+                    Some(_) => {}
                 }
             }
         }
@@ -346,50 +510,7 @@ async fn run_server_turn(
             let text = String::from_utf8_lossy(&bytes);
             let mut finished: Vec<Channel> = Vec::new();
             for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                let Ok(v) = serde_json::from_str::<Value>(line) else {
-                    continue;
-                };
-                let ch = v["channel"].as_str().and_then(parse_channel);
-                match (v["type"].as_str().unwrap_or(""), ch) {
-                    ("delta", Some(ch)) => {
-                        let _ = ev_tx.send(BackendEvent::Delta {
-                            channel: ch,
-                            delta: v["delta"].as_str().unwrap_or("").to_string(),
-                            first_ms: v["first_ms"].as_u64(),
-                        });
-                    }
-                    ("done", Some(ch)) => {
-                        finished.push(ch);
-                        let answer = if let Some(err) = v["error"].as_str() {
-                            Err(err.to_string())
-                        } else {
-                            Ok(Answer {
-                                text: v["text"].as_str().unwrap_or("").to_string(),
-                                related: v["related"]
-                                    .as_array()
-                                    .into_iter()
-                                    .flatten()
-                                    .filter_map(|r| r.as_str().map(str::to_string))
-                                    .collect(),
-                                sources: v["sources"].as_str().map(str::to_string),
-                            })
-                        };
-                        let _ = ev_tx.send(BackendEvent::ChannelDone {
-                            channel: ch,
-                            answer,
-                            first_ms: v["first_ms"].as_u64(),
-                            total_ms: v["total_ms"].as_u64().unwrap_or(0),
-                        });
-                    }
-                    ("stopped", Some(ch)) => {
-                        finished.push(ch);
-                        let _ = ev_tx.send(BackendEvent::ChannelStopped {
-                            channel: ch,
-                            total_ms: v["total_ms"].as_u64().unwrap_or(0),
-                        });
-                    }
-                    _ => {}
-                }
+                deliver(line, &mut finished, ev_tx);
             }
             let total_ms = started.elapsed().as_millis() as u64;
             for &ch in channels {
@@ -517,5 +638,191 @@ fn mock_answer_for(ch: Channel, question: &str, turn_no: usize) -> String {
             "{prefix}### {} · 回答\n\n已收到问题：**{question}**。\n\n- 支持多渠道并排流式对比\n- 支持 Markdown、代码块与多轮追问\n",
             ch.label()
         ),
+    }
+}
+
+
+mod stream {
+    use std::rc::Rc;
+    use std::time::Duration;
+
+    use nsh_core::prelude::timer;
+    use serde_json::Value;
+    use tokio::sync::mpsc;
+    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen_futures::JsFuture;
+    use web_sys::{AbortController, RequestInit, Response, TextDecodeOptions, TextDecoder};
+
+    use super::{BackendCmd, Shared, TurnEnd};
+    use crate::sse::SseParser;
+
+    /// The abort handle of the running streaming request.
+    pub type Abort = AbortController;
+
+    pub fn abort_current(shared: &Shared) {
+        if let Some(ctrl) = shared.abort.borrow().as_ref() {
+            ctrl.abort();
+        }
+    }
+
+    fn js_err(e: JsValue) -> String {
+        e.as_string()
+            .or_else(|| js_sys::Reflect::get(&e, &JsValue::from_str("message")).ok().and_then(|m| m.as_string()))
+            .unwrap_or_else(|| format!("{e:?}"))
+    }
+
+    fn is_abort(e: &JsValue) -> bool {
+        js_sys::Reflect::get(e, &JsValue::from_str("name"))
+            .ok()
+            .and_then(|n| n.as_string())
+            .as_deref()
+            == Some("AbortError")
+    }
+
+    enum Step<T> {
+        Value(T),
+        Stop,
+    }
+
+    /// Waits for `fut`, but returns early on Stop/Reset (command or cancel flag).
+    async fn until_stopped<T>(
+        fut: impl std::future::Future<Output = T>,
+        shared: &Shared,
+        turn: u64,
+        cmd_rx: &mut mpsc::UnboundedReceiver<BackendCmd>,
+    ) -> Step<T> {
+        tokio::pin!(fut);
+        loop {
+            tokio::select! {
+                v = &mut fut => return Step::Value(v),
+                _ = timer(Duration::from_millis(50)) => {
+                    if shared.cancel.get() || shared.turn.get() != turn {
+                        return Step::Stop;
+                    }
+                }
+                cmd = cmd_rx.recv() => {
+                    match cmd {
+                        Some(BackendCmd::Stop | BackendCmd::Reset) | None => return Step::Stop,
+                        // Other commands (login, refresh) are not handled mid-turn.
+                        Some(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// POSTs `body` to `/api/ask/stream` and calls `on_data` with the JSON payload of
+    /// every SSE event as soon as its frame arrives.
+    pub async fn run(
+        shared: &Rc<Shared>,
+        turn: u64,
+        body: &Value,
+        cmd_rx: &mut mpsc::UnboundedReceiver<BackendCmd>,
+        mut on_data: impl FnMut(&str),
+    ) -> TurnEnd {
+        let Some(window) = web_sys::window() else {
+            return TurnEnd::Failed("no window".into());
+        };
+        let Ok(ctrl) = AbortController::new() else {
+            return TurnEnd::Failed("AbortController unavailable".into());
+        };
+        *shared.abort.borrow_mut() = Some(ctrl.clone());
+
+        let init = RequestInit::new();
+        init.set_method("POST");
+        init.set_body(&JsValue::from_str(&body.to_string()));
+        let headers = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&headers, &"Content-Type".into(), &"application/json".into());
+        let _ = js_sys::Reflect::set(&headers, &"Accept".into(), &"text/event-stream".into());
+        init.set_headers(&headers);
+        init.set_signal(Some(&ctrl.signal()));
+
+        let stopped = |shared: &Shared| {
+            ctrl.abort();
+            let _ = shared;
+        };
+
+        let resp = match until_stopped(JsFuture::from(window.fetch_with_str_and_init("/api/ask/stream", &init)), shared, turn, cmd_rx).await {
+            Step::Value(Ok(v)) => v,
+            Step::Value(Err(e)) => {
+                return if is_abort(&e) || shared.cancel.get() {
+                    TurnEnd::Stopped
+                } else {
+                    TurnEnd::Failed(js_err(e))
+                };
+            }
+            Step::Stop => {
+                stopped(shared);
+                return TurnEnd::Stopped;
+            }
+        };
+        let Ok(resp) = resp.dyn_into::<Response>() else {
+            return TurnEnd::Failed("bad response".into());
+        };
+        if resp.status() == 404 || resp.status() == 405 {
+            return TurnEnd::NoStreamEndpoint;
+        }
+        if !resp.ok() {
+            return TurnEnd::Failed(format!("HTTP {}", resp.status()));
+        }
+        let Some(readable) = resp.body() else {
+            return TurnEnd::Failed("response has no body".into());
+        };
+        let reader: web_sys::ReadableStreamDefaultReader = match readable.get_reader().dyn_into() {
+            Ok(r) => r,
+            Err(_) => return TurnEnd::Failed("response body is not readable".into()),
+        };
+        let Ok(decoder) = TextDecoder::new() else {
+            return TurnEnd::Failed("TextDecoder unavailable".into());
+        };
+        let opts = TextDecodeOptions::new();
+        opts.set_stream(true);
+        let mut parser = SseParser::new();
+
+        loop {
+            let read = match until_stopped(JsFuture::from(reader.read()), shared, turn, cmd_rx).await {
+                Step::Value(r) => r,
+                Step::Stop => {
+                    ctrl.abort();
+                    return TurnEnd::Stopped;
+                }
+            };
+            let chunk = match read {
+                Ok(v) => v,
+                Err(e) => {
+                    return if is_abort(&e) || shared.cancel.get() {
+                        TurnEnd::Stopped
+                    } else {
+                        // Connection broke mid-stream: finish with what arrived.
+                        TurnEnd::Ended
+                    };
+                }
+            };
+            let done = js_sys::Reflect::get(&chunk, &"done".into())
+                .ok()
+                .and_then(|d| d.as_bool())
+                .unwrap_or(false);
+            if done {
+                break;
+            }
+            let value = js_sys::Reflect::get(&chunk, &"value".into()).unwrap_or(JsValue::UNDEFINED);
+            let bytes = js_sys::Uint8Array::new(&value);
+            // { stream: true } keeps a multi-byte character split across chunks
+            // until the rest of it arrives.
+            let text = decoder
+                .decode_with_js_u8_array_and_options(&bytes, &opts)
+                .unwrap_or_default();
+            for data in parser.push(&text) {
+                on_data(&data);
+            }
+        }
+        let tail = decoder.decode().unwrap_or_default();
+        for data in parser.push(&tail) {
+            on_data(&data);
+        }
+        if let Some(data) = parser.finish() {
+            on_data(&data);
+        }
+        TurnEnd::Ended
     }
 }

@@ -211,6 +211,9 @@ jobs:
         with:
           version: "0.11.0"
           components: web
+      # The web build calls JS through wasm-bindgen (streaming fetch); nsh needs the CLI of the same version.
+      - name: Install wasm-bindgen CLI
+        run: cargo install wasm-bindgen-cli --version 0.2.130 --locked
       - name: Package static site
         working-directory: gui
         run: |
