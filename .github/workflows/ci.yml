@@ -30,7 +30,7 @@ jobs:
         with:
           workspaces: pask
       - name: Install GTK 4 development files
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
       - name: cargo test --workspace
         run: cargo test --workspace
       # The GUI and CLI already carry clippy warnings, so this reports them without failing.
@@ -47,7 +47,7 @@ jobs:
         with:
           workspaces: pask
       - name: Install GTK 4 development files
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
       - uses: native-shell/setup-nsh@v1
         with:
           version: "0.11.0"
@@ -70,7 +70,7 @@ jobs:
         with:
           workspaces: pask
       - name: Install GTK 4 development files
-        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
       - uses: native-shell/setup-nsh@v1
         with:
           version: "0.11.0"
@@ -116,7 +116,11 @@ jobs:
       # The runner image ships the Android SDK and sdkmanager; android-actions/setup-android@v3
       # fails here because it installs the retired "tools" package.
       - name: Install Android SDK packages
-        run: sdkmanager "platforms;android-36" "build-tools;35.0.1"
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SM="$(command -v sdkmanager || ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)"
+          "$SM" "platforms;android-36" "build-tools;35.0.1"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
       - uses: native-shell/setup-nsh@v1
         with:
           version: "0.11.0"
