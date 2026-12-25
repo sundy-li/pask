@@ -1,3 +1,7 @@
+[workspace]
+members = [".", "gui"]
+default-members = ["."]
+
 [package]
 name = "pask-cli"
 version = "0.1.0"

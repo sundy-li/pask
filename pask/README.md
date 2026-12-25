@@ -386,3 +386,16 @@ Captured from a guest session (December 2026), following [Gemini-API](https://gi
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+
+## Desktop GUI (macOS, Windows, Linux)
+
+A native desktop GUI built with [Native Shell (NSH)](https://nsh.dev) lives in `pask/gui/`. It shares the same Rust channel clients and login sessions as the CLI/TUI, presenting selected channels side by side with streaming Markdown rendering, multi-turn follow-ups, solo mode, history, theme switching, and a login manager.
+
+```bash
+cd pask/gui
+nsh run                       # run on macOS, Windows, or Linux
+nsh package --target macos    # package macOS .app (on macOS)
+nsh package --target windows  # package Windows .exe / .zip
+```
+
+See [`gui/README.md`](gui/README.md) for details and testing instructions.
