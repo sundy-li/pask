@@ -20,17 +20,17 @@ Requires Rust and [`nsh`](https://nsh.dev/docs/installation):
 
 ```bash
 # Run directly on your desktop (macOS, Windows, or Linux)
-cd pask/gui
+cd gui
 nsh run
 
 # Or via Cargo directly
-cargo run --manifest-path pask/gui/Cargo.toml
+cargo run --manifest-path gui/Cargo.toml
 ```
 
 ## Packaging
 
 ```bash
-cd pask/gui
+cd gui
 
 # macOS (.app bundle; run on macOS 14+ with Xcode Command Line Tools)
 nsh package --target macos --sign -
@@ -45,12 +45,11 @@ nsh package --target linux
 ## Testing
 
 ```bash
-# Workspace Rust unit tests
-cd pask
+# Workspace Rust unit tests (from the repository root)
 cargo test --workspace
 
 # Headless NSH UI tests (runs with mock streaming responses)
-cd pask/gui
+cd gui
 PASK_GUI_MOCK=1 nsh test
 ```
 
@@ -68,9 +67,9 @@ PASK_GUI_MOCK=1 nsh test
   the Xcode Command Line Tools and `nsh` installed:
 
   ```bash
-  cd pask/gui
+  cd gui
   nsh package --target macos --sign -
-  # result: pask/gui/.nsh/out/pask.app  (use --arch universal for Apple silicon + Intel)
+  # result: gui/.nsh/out/pask.app  (use --arch universal for Apple silicon + Intel)
   ```
 
 ## Web (NSH web target)
@@ -82,7 +81,7 @@ The build needs `rustup target add wasm32-unknown-unknown` and `clang`; the `web
 runtime component is downloaded by `nsh` on first use.
 
 ```bash
-cd pask/gui
+cd gui
 nsh package --target web                 # .nsh/out/Pask/
 nsh run --target web                     # dev server with hot reload, http://127.0.0.1:8790/
 

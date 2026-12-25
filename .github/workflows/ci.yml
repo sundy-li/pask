@@ -13,10 +13,6 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
 
-defaults:
-  run:
-    working-directory: pask
-
 jobs:
   rust:
     name: Rust tests (Linux)
@@ -27,8 +23,6 @@ jobs:
         with:
           components: clippy
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: pask
       - name: Install GTK 4 development files
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
       - name: cargo test --workspace
@@ -44,18 +38,16 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: pask
       - name: Install GTK 4 development files
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
       - uses: native-shell/setup-nsh@v1
         with:
           version: "0.11.0"
       - name: nsh check
-        working-directory: pask/gui
+        working-directory: gui
         run: nsh check
       - name: PASK_GUI_MOCK=1 nsh test
-        working-directory: pask/gui
+        working-directory: gui
         run: PASK_GUI_MOCK=1 nsh test
 
   web:
@@ -67,8 +59,6 @@ jobs:
         with:
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: pask
       - name: Install GTK 4 development files
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
       - uses: native-shell/setup-nsh@v1
@@ -78,7 +68,7 @@ jobs:
       - name: cargo check pask-gui for wasm32
         run: cargo check -p pask-gui --lib --target wasm32-unknown-unknown
       - name: nsh package --target web
-        working-directory: pask/gui
+        working-directory: gui
         run: nsh package --target web
       - name: Build pask-web server
         run: cargo build --release -p pask-gui --bin pask-web
@@ -95,8 +85,8 @@ jobs:
         with:
           name: pask-gui-web-linux-x64
           path: |
-            pask/gui/.nsh/out/Pask/
-            pask/target/release/pask-web
+            gui/.nsh/out/Pask/
+            target/release/pask-web
 
   android:
     name: Android APK build
@@ -107,8 +97,6 @@ jobs:
         with:
           targets: aarch64-linux-android
       - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: pask
       - name: Install GTK 4 development files (nsh builds the host crate first)
         run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
       - uses: actions/setup-java@v4
@@ -128,9 +116,9 @@ jobs:
           version: "0.11.0"
           components: android
       - name: nsh package --target android
-        working-directory: pask/gui
+        working-directory: gui
         run: nsh package --target android --abi arm64-v8a
       - uses: actions/upload-artifact@v4
         with:
           name: pask-gui-android-arm64-debug
-          path: pask/gui/.nsh/out/*.apk
+          path: gui/.nsh/out/*.apk

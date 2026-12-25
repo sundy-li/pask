@@ -268,7 +268,7 @@ async fn run_mock_turn(
         let ans = Answer {
             text,
             related: vec![format!("{} 进阶示例", ch.label())],
-            sources: Some("1. [Native Shell Docs](https://nsh.dev/docs)\n2. [pask GitHub](https://github.com/sundy-li/pskills)".into()),
+            sources: Some("1. [Native Shell Docs](https://nsh.dev/docs)\n2. [pask GitHub](https://github.com/sundy-li/pask)".into()),
         };
         chunks.push((ch, parts, ans));
     }

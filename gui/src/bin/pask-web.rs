@@ -78,7 +78,7 @@ fn main() {
     }
     if !dir.join("index.html").is_file() {
         eprintln!(
-            "pask-web: {} has no index.html; build it first with nsh package --target web in pask/gui (or pass --dir)",
+            "pask-web: {} has no index.html; build it first with nsh package --target web in gui (or pass --dir)",
             dir.display()
         );
         std::process::exit(1);

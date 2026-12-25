@@ -1,4 +1,6 @@
 # Local backups and build output
 /pask-backup-*/
 target
+.nsh/
+dist/
 .DS_Store
