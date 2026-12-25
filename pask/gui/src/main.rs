@@ -10,6 +10,29 @@ use nsh_platform_macos as platform;
 use nsh_platform_windows as platform;
 
 #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+fn initial_window_size() -> (i32, i32) {
+    if let Ok(raw) = std::env::var("PASK_GUI_SIZE") {
+        let mut parts = raw.trim().split(['x', 'X', ',']);
+        if let (Some(w), Some(h)) = (
+            parts.next().and_then(|s| s.trim().parse::<i32>().ok()),
+            parts.next().and_then(|s| s.trim().parse::<i32>().ok()),
+        ) && w >= 320
+            && h >= 480
+        {
+            return (w, h);
+        }
+    }
+    if std::env::var("PASK_GUI_LAYOUT")
+        .ok()
+        .map(|s| s.trim().eq_ignore_ascii_case("mobile"))
+        .unwrap_or(false)
+    {
+        return (412, 915);
+    }
+    (1280, 800)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
 fn main() -> impl std::process::Termination {
     env_logger::init();
     platform::run_app(
@@ -18,11 +41,11 @@ fn main() -> impl std::process::Termination {
             title: "pask".to_owned(),
             #[cfg(any(target_os = "linux", target_os = "windows"))]
             app_id: "dev.sundy.pask".to_owned(),
-            size: (1280, 800),
+            size: initial_window_size(),
             ..Default::default()
         },
     )
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
-compile_error!("Run pask-gui on macOS, Windows, or Linux.");
+fn main() {}

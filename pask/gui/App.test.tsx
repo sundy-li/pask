@@ -115,3 +115,83 @@ test("streams side-by-side answers, supports follow-up and new chat in mock mode
   }
   await app.waitUntil(() => hasText(app, "History (2)"));
 });
+
+
+test("mobile/android viewport renders compact top bar, channel picker sheet, and horizontal tabs", async () => {
+  const app = await open(".", { width: 412, height: 915 });
+  await app.waitFor("text:发送");
+
+  const texts = app.texts();
+  expect(texts).toContain("pask");
+  expect(texts).toContain("对比");
+  expect(texts).toContain("一键群发 · 多 AI 对比");
+  expect(texts).toContain("新对话");
+  expect(texts).toContain("历史");
+  expect(texts).toContain("账号");
+
+  // Open channel multi-select sheet
+  await app.press("id:mobile-channel-picker-btn");
+  await app.waitFor("完成");
+  const pickerTexts = app.texts();
+  for (const label of ALL_CHANNELS) {
+    expect(pickerTexts.some((t) => t === label || t === `✓ ${label}`)).toBe(true);
+  }
+  await app.press("text:完成");
+  await app.waitFor("text:完成", { state: "gone" });
+
+  // Open and close login sheet
+  await app.press("text:账号");
+  await app.waitFor("渠道账号与登录状态");
+  await app.press("text:关闭");
+  await app.waitFor("渠道账号与登录状态", { state: "gone" });
+});
+
+test("mobile/android viewport streams answers, switches channel tabs, and supports compare view", async () => {
+  const app = await open(".", { width: 412, height: 915 });
+  await app.waitFor("text:发送");
+
+  // Pin to 元宝, 秘塔, 智谱 via the mobile channel picker sheet
+  await app.press("id:mobile-channel-picker-btn");
+  await app.waitFor("完成");
+  for (const label of PINNED_CHANNELS) {
+    if (!app.texts().includes(`✓ ${label}`)) {
+      await app.press(`text:${label} >> nth=0`);
+      await app.waitUntil(() => app.texts().includes(`✓ ${label}`));
+    }
+  }
+  for (const label of ALL_CHANNELS) {
+    if (!PINNED_CHANNELS.includes(label) && app.texts().includes(`✓ ${label}`)) {
+      await app.press(`text:✓ ${label}`);
+      await app.waitUntil(() => !app.texts().includes(`✓ ${label}`));
+    }
+  }
+  await app.press("text:完成");
+  await app.waitFor("text:完成", { state: "gone" });
+
+  // Ask a question in mock mode
+  await app.type("id:question-input", "Rust quickselect");
+  await app.press("id:mobile-send-btn");
+
+  // Wait for streaming to finish
+  await app.waitFor("text:发送", { timeout: 5000 });
+  await app.waitFor("元宝 · 回答", { timeout: 5000 });
+
+  // Switch to 秘塔 tab
+  await app.press("text:秘塔");
+  await app.waitFor("秘塔 · 搜索综合", { timeout: 5000 });
+
+  // Switch to 智谱 tab
+  await app.press("text:智谱");
+  await app.waitFor("智谱清言 · 解析", { timeout: 5000 });
+
+  // Switch to 对比 (Compare) overview tab — all 3 channels visible stacked
+  await app.press("id:mobile-tab-compare");
+  await app.waitFor("对比问题：Rust quickselect", { timeout: 5000 });
+  await app.waitFor("元宝 · 回答", { timeout: 5000 });
+  await app.waitFor("秘塔 · 搜索综合", { timeout: 5000 });
+  await app.waitFor("智谱清言 · 解析", { timeout: 5000 });
+
+  // New Chat resets back to empty state
+  await app.press("text:新对话");
+  await app.waitFor("一键群发 · 多 AI 对比", { timeout: 5000 });
+});

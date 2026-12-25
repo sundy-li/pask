@@ -171,6 +171,16 @@ pub async fn login(ch: Channel, flag: Option<&str>, configured: Option<&Path>) -
     let Some(site) = site(ch) else {
         bail!("{} needs no login", ch.label());
     };
+    #[cfg(target_os = "android")]
+    {
+        let _ = (site, flag, configured);
+        bail!(
+            "{} 需要在桌面端浏览器登录。Android 端可直接使用免登录渠道（元宝、秘塔、智谱、Kimi）",
+            ch.label()
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    {
     let exe = find_browser(flag, configured)?;
     let profile = config::dir().join(profile_dir(&exe));
     config::create_private_dir(&profile)?;
@@ -217,6 +227,7 @@ pub async fn login(ch: Channel, flag: Option<&str>, configured: Option<&Path>) -
     let path = config::save_session(ch, &session)?;
     eprintln!("pask: logged in to {}; saved {}", ch.label(), path.display());
     Ok(())
+    }
 }
 
 /// Runs `pask logout <ch>`: forgets the saved session (the browser profile keeps its login).

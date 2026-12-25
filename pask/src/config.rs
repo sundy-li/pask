@@ -108,13 +108,31 @@ pub struct KagiConfig {
     pub session: Option<String>,
 }
 
-/// The config directory: `$XDG_CONFIG_HOME/pask`, or `~/.config/pask`.
+static DATA_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Sets a process-wide config/session directory override (used on Android where
+/// `HOME` and `XDG_CONFIG_HOME` are typically unset).
+pub fn set_data_dir(dir: PathBuf) {
+    let _ = DATA_DIR_OVERRIDE.set(dir);
+}
+
+/// The config directory: explicit override / `$PASK_DATA_DIR`, else
+/// `$XDG_CONFIG_HOME/pask`, else `~/.config/pask`, falling back to
+/// `<temp_dir>/pask` when `HOME` is unset (e.g. mobile sandboxes).
 pub fn dir() -> PathBuf {
-    let base = std::env::var_os("XDG_CONFIG_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".config"));
-    base.join("pask")
+    if let Some(dir) = DATA_DIR_OVERRIDE.get() {
+        return dir.clone();
+    }
+    if let Some(dir) = std::env::var_os("PASK_DATA_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if let Some(xdg) = std::env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(xdg).join("pask");
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home).join(".config").join("pask");
+    }
+    std::env::temp_dir().join("pask")
 }
 
 /// Loads the config file. `flag` is the `--config` value. Returns the path that was read.
