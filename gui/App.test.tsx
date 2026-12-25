@@ -261,3 +261,36 @@ test("mobile/android Settings opens and closes the in-app WebView login view", a
   await app.waitFor("id:mobile-webview-login-modal", { state: "gone" });
   await app.waitFor("id:mobile-send-btn");
 });
+
+// A 1×1 PNG, the file the test's photo picker hands the app.
+const PNG_1PX = new Uint8Array([
+  0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+  0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1f, 0x15, 0xc4,
+  0x89, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0xf8, 0xcf, 0xc0, 0xf0,
+  0x1f, 0x00, 0x05, 0x00, 0x01, 0xff, 0x89, 0x99, 0x3d, 0x1d, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45,
+  0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+]);
+
+test("mobile/android composer attaches images, removes them, and sends them with the question", async () => {
+  const app = await open(".", { width: 412, height: 915 });
+  await app.waitFor("id:mobile-send-btn");
+  await pinMobileChannels(app, PINNED_CHANNELS);
+  app.onPick(() => [{ name: "shapes.png", type: "image/png", data: PNG_1PX }]);
+
+  // Pick one image, then take it off again.
+  await app.press("id:mobile-image-button");
+  await app.waitFor("id:attachment-strip");
+  expect(app.picks().length).toBe(1);
+  await app.press("id:attachment-remove");
+  await app.waitUntil(() => app.count("id:attachment-strip") === 0);
+
+  // Pick it again and send it with a question.
+  await app.press("id:mobile-image-button");
+  await app.waitFor("id:attachment-strip");
+  await app.type("id:question-input", "图片里有什么");
+  await app.press("id:mobile-send-btn");
+  await app.waitUntil(() => app.texts().some((t) => t.includes("收到 1 张图片")), { timeout: 5000 });
+  // The strip empties once the question is sent; its image shows above the bubble.
+  expect(app.count("id:attachment-strip")).toBe(0);
+  await app.waitFor("id:sent-images");
+});

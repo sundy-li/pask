@@ -18,7 +18,7 @@ Rust CLI that asks several web AI search engines in parallel, as a multi-turn ch
 - `src/gemini.rs`: Gemini (gemini.google.com), as a guest or with a `pask login gemini` session. Pure HTTP with a cookie jar; `StreamGenerate`, renews `__Secure-1PSIDTS` through `RotateCookies`. Temporary chats by default (`[gemini] temporary`).
 - `src/login.rs`: `pask login`/`logout`: a browser (Chrome, Edge, Chromium, ego lite) with pask's own profile, a minimal CDP client over a websocket, per-channel `site()` rules for when a login is done. Sites that sign in with Google (`plain`) log in in a window without the DevTools port first, since Google blocks debuggable browsers.
 - `src/kagi.rs`: Kagi Quick Answer for the first turn, Kagi Assistant for follow-ups.
-- `src/doubao.rs`: 豆包 (doubao.com), logged in via `pask login doubao`. Pure HTTP SSE against `/samantha/chat/completion`.
+- `src/doubao.rs`: 豆包 (doubao.com), logged in via `pask login doubao`. Pure HTTP SSE against `/samantha/chat/completion`; images go to ImageX first (temporary key from `prepare_upload`, AWS SigV4). The only channel that takes images (`Channel::supports_images`).
 
 ## Channels
 

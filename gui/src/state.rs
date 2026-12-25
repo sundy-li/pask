@@ -21,6 +21,8 @@ pub struct TurnEntry {
     pub error: Option<String>,
     pub sources: Option<String>,
     pub related: Vec<String>,
+    /// The images sent with the question, as `data:` URIs for the thumbnails.
+    pub images: Vec<String>,
 }
 
 /// Complete display state of one channel column.

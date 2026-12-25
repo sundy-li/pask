@@ -21,7 +21,7 @@ use std::time::Duration;
 use nsh_core::platform::HttpRequest;
 use nsh_core::prelude::{fetch, spawn, timer};
 use nsh_core::time::Instant;
-use pask_cli::{Answer, Channel, LoginState};
+use pask_cli::{Answer, Channel, Image, LoginState};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
@@ -30,6 +30,7 @@ use tokio::sync::mpsc;
 pub enum BackendCmd {
     Ask {
         question: String,
+        images: Vec<Image>,
         channels: Vec<Channel>,
     },
     Stop,
@@ -276,7 +277,8 @@ async fn worker_loop(
                     result,
                 });
             }
-            BackendCmd::Ask { question, channels } => {
+            // The web build has no image button; `pask-web` takes no images.
+            BackendCmd::Ask { question, images: _, channels } => {
                 shared.cancel.set(false);
                 let turn = shared.turn.get() + 1;
                 shared.turn.set(turn);

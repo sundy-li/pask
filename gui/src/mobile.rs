@@ -45,6 +45,7 @@ pub struct MobileAppProps {
     pub show_login_panel: Signal<bool>,
     pub show_history_panel: Signal<bool>,
     pub input_text: Signal<String>,
+    pub attachments: Signal<Vec<pask_cli::Image>>,
     pub history: Signal<Vec<String>>,
     pub answering: Signal<bool>,
     pub notice: Signal<Option<String>>,
@@ -67,6 +68,7 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
     let _ = p.show_login_panel;
     let show_drawer = p.show_history_panel;
     let input_text = p.input_text;
+    let attachments = p.attachments;
     let history = p.history;
     let answering = p.answering;
     let notice = p.notice;
@@ -870,6 +872,7 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                 ),
                         ),
                 )
+                .child(crate::attach::preview_strip(attachments))
                 .child(
                     view()
                         .flex_row()
@@ -905,6 +908,10 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                         .text_color(move || pal().text_primary),
                                 ),
                         )
+                        .child(when(
+                            || crate::attach::ENABLED,
+                            move || crate::attach::image_button("mobile-image-button", attachments, notice, 38.0),
+                        ))
                         .child(
                             view()
                                 .flex_1()
@@ -917,7 +924,8 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                         .min_h(px(24.0))
                                         .max_h(px(100.0))
                                         .multiline(true)
-                                        .submit_behavior(SubmitBehavior::Submit)
+                                        // Sending hides the software keyboard, as 元宝 does.
+                                        .submit_behavior(SubmitBehavior::BlurAndSubmit)
                                         .value(input_text)
                                         .placeholder("发消息，同时问多个 AI...")
                                         .text_size(px(15.5))
@@ -951,7 +959,11 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                     if answering.get() {
                                         backend_stored.with(|b| b.send(BackendCmd::Stop));
                                     } else {
-                                        submit_for_btn(input_text.get());
+                                        let q = input_text.get();
+                                        if !q.trim().is_empty() {
+                                            dismiss_keyboard();
+                                        }
+                                        submit_for_btn(q);
                                     }
                                 })
                                 .child(
@@ -1397,6 +1409,17 @@ fn mobile_single_channel_view(
                                                             view()
                         .flex_col()
                         .gap(px(6.0))
+                        // The question's images, above its bubble as 元宝 shows them
+                        .child(when(
+                            move || !turn_sig.get().images.is_empty(),
+                            move || {
+                                view()
+                                    .test_id("sent-images")
+                                    .flex_row()
+                                    .justify_end()
+                                    .child(crate::attach::sent_images(turn_sig.get().images, 96.0))
+                            },
+                        ))
                         // Right-aligned user question bubble (群问-inspired)
                         .child(
                             view()

@@ -8,7 +8,7 @@ use futures_util::StreamExt;
 use rustyline::{DefaultEditor, error::ReadlineError};
 
 use pask_cli::output::{Format, Output};
-use pask_cli::{Channel, Clients, config, connect_channel, login, tui};
+use pask_cli::{Channel, Clients, Image, config, connect_channel, login, tui};
 
 /// Ask several web AI search engines at once, in a multi-turn chat.
 #[derive(Parser)]
@@ -41,6 +41,10 @@ struct Cli {
     /// JSON `done` event. Channels without a saved state start a new conversation.
     #[arg(long, value_name = "JSON")]
     resume: Option<String>,
+    /// An image to send with the first question; repeat for several. Only 豆包 (doubao) takes
+    /// images; other channels answer that question with an error.
+    #[arg(long, value_name = "PATH")]
+    image: Vec<PathBuf>,
     /// Config file. Default: $PASK_CONFIG, or ~/.config/pask/config.toml.
     #[arg(long, value_name = "PATH", global = true)]
     config: Option<PathBuf>,
@@ -91,6 +95,15 @@ async fn main() -> Result<()> {
         None => None,
     };
     let first = first.map(|q| q.trim().to_string()).filter(|q| !q.is_empty());
+    let mut images = Vec::new();
+    for path in &cli.image {
+        let bytes = std::fs::read(path).with_context(|| format!("read {}", path.display()))?;
+        let name = path.file_name().map_or_else(|| "image.jpg".into(), |n| n.to_string_lossy().into_owned());
+        images.push(Image { name, bytes });
+    }
+    if !images.is_empty() && first.is_none() {
+        anyhow::bail!("--image needs a question to go with it (-q)");
+    }
     let resume: serde_json::Value = match &cli.resume {
         Some(s) => serde_json::from_str(s).context("--resume is not valid JSON")?,
         None => serde_json::Value::Null,
@@ -123,7 +136,7 @@ async fn main() -> Result<()> {
     }
     if tui {
         let live = cli.output != Some(Format::Text);
-        return tui::run(clients, first, live, cli.sources, theme).await;
+        return tui::run(clients, first, images, live, cli.sources, theme).await;
     }
     let names: Vec<&str> = clients.channels().iter().map(|c| c.label()).collect();
     eprintln!("pask: asking {}. {HELP}", names.join(" + "));
@@ -159,7 +172,8 @@ async fn main() -> Result<()> {
             }
             _ => {}
         }
-        ask_all(&mut clients, q, &out).await;
+        let images = std::mem::take(&mut images);
+        ask_all(&mut clients, q, &images, &out).await;
         out.borrow_mut().end(clients.state());
     }
     Ok(())
@@ -167,10 +181,10 @@ async fn main() -> Result<()> {
 
 /// Asks every channel at once. `out` gets each channel's text as it arrives and each
 /// answer as soon as it is ready. The caller ends the turn with `Output::end`.
-async fn ask_all(clients: &mut Clients, q: &str, out: &RefCell<Output>) {
+async fn ask_all(clients: &mut Clients, q: &str, images: &[Image], out: &RefCell<Output>) {
     let on_delta = |ch, d: &str| out.borrow_mut().delta(ch, d);
     let channels = clients.channels();
-    let mut tasks = clients.ask_each(q, &on_delta, None);
+    let mut tasks = clients.ask_each(q, images, &on_delta, None);
     out.borrow_mut().begin(q, &channels);
     let mut interrupted = false;
     loop {

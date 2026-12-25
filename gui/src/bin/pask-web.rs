@@ -389,7 +389,7 @@ async fn real_turn(
     let mut remaining: Vec<Channel> = channels.to_vec();
     let mut stopped = false;
     {
-        let mut tasks = conv.clients.ask_selected(question, &on_delta, channels);
+        let mut tasks = conv.clients.ask_selected(question, &[], &on_delta, channels);
         loop {
             tokio::select! {
                 next = tasks.next() => match next {

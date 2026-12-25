@@ -7,14 +7,19 @@
 
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
+use hmac::{Hmac, Mac};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::config::Session;
-use crate::{Answer, Channel, USER_AGENT};
+use crate::{Answer, Channel, Image, USER_AGENT};
 
 const ORIGIN: &str = "https://www.doubao.com";
 const REFERER: &str = "https://www.doubao.com/chat/";
 const COMPLETION_URL: &str = "https://www.doubao.com/samantha/chat/completion";
+const PREPARE_UPLOAD_URL: &str = "https://www.doubao.com/alice/resource/prepare_upload";
+/// The page's same-origin proxy of the ImageX OpenAPI (`imagex.bytedanceapi.com`).
+const IMAGEX_URL: &str = "https://www.doubao.com/top/v1";
 
 const AUTH_EXPIRED_CODES: &[i64] = &[710012000, 710012001];
 const RISK_CONTROL_CODES: &[i64] = &[710022002, 710022004];
@@ -68,13 +73,22 @@ impl Doubao {
         }
     }
 
-    /// Asks `query` in the current conversation, streaming text deltas to `on_delta`.
-    pub async fn ask(&mut self, query: &str, on_delta: &mut dyn FnMut(&str)) -> Result<Answer> {
+    /// Asks `query`, with `images`, in the current conversation, streaming text deltas
+    /// to `on_delta`.
+    pub async fn ask(&mut self, query: &str, images: &[Image], on_delta: &mut dyn FnMut(&str)) -> Result<Answer> {
+        let mut uploaded = Vec::new();
+        if !images.is_empty() {
+            let token = self.prepare_upload().await?;
+            for img in images {
+                uploaded.push(self.upload(&token, img).await.with_context(|| format!("upload {} to 豆包", img.name))?);
+            }
+        }
         let local_conv_id = self
             .local_conversation_id
             .get_or_insert_with(|| format!("local_{}", uuid::Uuid::new_v4().simple()))
             .clone();
-        let body = request_body(query, self.conversation_id.as_deref(), &local_conv_id, self.bot_id.as_deref());
+        let body =
+            request_body(query, &uploaded, self.conversation_id.as_deref(), &local_conv_id, self.bot_id.as_deref());
         let params = query_params(self.ms_token.as_deref());
 
         let mut req = self
@@ -128,6 +142,224 @@ impl Doubao {
         }
         Ok(answer)
     }
+
+    /// `prepare_upload`: the ImageX service id and a temporary key (valid for an hour).
+    async fn prepare_upload(&self) -> Result<UploadToken> {
+        let mut req = self
+            .http
+            .post(PREPARE_UPLOAD_URL)
+            .query(&query_params(self.ms_token.as_deref()))
+            .header("cookie", &self.cookie)
+            .header("origin", ORIGIN)
+            .header("referer", REFERER)
+            .header("agw-js-conv", "str")
+            .json(&json!({"tenant_id": "5", "scene_id": "5", "resource_type": 2}));
+        if let Some(csrf) = &self.csrf_token {
+            req = req.header("x-tt-passport-csrf-token", csrf);
+        }
+        let v: Value = req.send().await.context("POST prepare_upload")?.json().await.context("prepare_upload reply")?;
+        check_json_error(&v.to_string())?;
+        UploadToken::from_reply(&v)
+    }
+
+    /// Uploads `img` to ImageX as the page does: `ApplyImageUpload` gives a store URI
+    /// and an upload host, the bytes go there, and `CommitImageUpload` finishes it.
+    async fn upload(&self, token: &UploadToken, img: &Image) -> Result<UploadedImage> {
+        let apply = [
+            ("Action", "ApplyImageUpload".to_string()),
+            ("Version", "2018-08-01".to_string()),
+            ("ServiceId", token.service_id.clone()),
+            ("NeedFallback", "true".to_string()),
+            ("FileSize", img.bytes.len().to_string()),
+            ("FileExtension", format!(".{}", img.ext())),
+            ("s", uuid::Uuid::new_v4().simple().to_string()[..11].to_string()),
+        ];
+        let v = self.imagex(token, "GET", &apply, None).await.context("ApplyImageUpload")?;
+        let addr = &v["Result"]["UploadAddress"];
+        let store = &addr["StoreInfos"][0];
+        let (Some(uri), Some(auth), Some(host), Some(session_key)) = (
+            store["StoreUri"].as_str(),
+            store["Auth"].as_str(),
+            addr["UploadHosts"][0].as_str(),
+            addr["SessionKey"].as_str(),
+        ) else {
+            bail!("ApplyImageUpload gave no upload address: {}", short(&v));
+        };
+
+        let resp: Value = self
+            .http
+            .post(format!("https://{host}/upload/v1/{uri}"))
+            .header("authorization", auth)
+            .header("content-crc32", format!("{:08x}", crc32fast::hash(&img.bytes)))
+            .header("content-type", "application/octet-stream")
+            .header("content-disposition", "attachment; filename=\"undefined\"")
+            .header("origin", ORIGIN)
+            .header("referer", "https://www.doubao.com/")
+            .body(img.bytes.clone())
+            .send()
+            .await
+            .context("upload the image bytes")?
+            .json()
+            .await
+            .context("image upload reply")?;
+        if resp["code"].as_i64() != Some(2000) {
+            bail!("image upload failed: {}", short(&resp));
+        }
+
+        let commit = [
+            ("Action", "CommitImageUpload".to_string()),
+            ("Version", "2018-08-01".to_string()),
+            ("ServiceId", token.service_id.clone()),
+        ];
+        let body = json!({ "SessionKey": session_key }).to_string();
+        let v = self.imagex(token, "POST", &commit, Some(&body)).await.context("CommitImageUpload")?;
+        UploadedImage::from_commit(&v, img)
+    }
+
+    /// One ImageX OpenAPI call through the page's proxy, signed with the temporary key.
+    async fn imagex(&self, token: &UploadToken, method: &str, query: &[(&str, String)], body: Option<&str>) -> Result<Value> {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let headers = sigv4(token, method, query, body, now);
+        let mut req = match body {
+            Some(b) => self.http.post(IMAGEX_URL).header("content-type", "application/json").body(b.to_string()),
+            None => self.http.get(IMAGEX_URL),
+        };
+        req = req.query(query).header("cookie", &self.cookie).header("origin", ORIGIN).header("referer", REFERER);
+        for (k, v) in headers {
+            req = req.header(k, v);
+        }
+        let v: Value = req.send().await?.json().await?;
+        if let Some(err) = v["ResponseMetadata"].get("Error") {
+            bail!("ImageX error: {}", short(err));
+        }
+        Ok(v)
+    }
+}
+
+/// The temporary ImageX key `prepare_upload` hands out.
+struct UploadToken {
+    service_id: String,
+    access_key: String,
+    secret_key: String,
+    session_token: String,
+}
+
+impl UploadToken {
+    fn from_reply(v: &Value) -> Result<Self> {
+        let d = &v["data"];
+        let t = &d["upload_auth_token"];
+        let field = |x: &Value| x.as_str().filter(|s| !s.is_empty()).map(str::to_string);
+        match (field(&d["service_id"]), field(&t["access_key"]), field(&t["secret_key"]), field(&t["session_token"])) {
+            (Some(service_id), Some(access_key), Some(secret_key), Some(session_token)) => {
+                Ok(Self { service_id, access_key, secret_key, session_token })
+            }
+            _ => bail!("prepare_upload gave no upload key"),
+        }
+    }
+}
+
+/// An image stored on ImageX, as the chat message refers to it.
+#[derive(Debug, PartialEq)]
+struct UploadedImage {
+    name: String,
+    uri: String,
+    width: i64,
+    height: i64,
+    format: String,
+}
+
+impl UploadedImage {
+    fn from_commit(v: &Value, img: &Image) -> Result<Self> {
+        let r = &v["Result"];
+        let Some(uri) = r["Results"][0]["Uri"].as_str().filter(|s| !s.is_empty()) else {
+            bail!("CommitImageUpload gave no uri: {}", short(v));
+        };
+        let p = &r["PluginResult"][0];
+        Ok(Self {
+            name: img.name.clone(),
+            uri: uri.to_string(),
+            width: p["ImageWidth"].as_i64().unwrap_or(0),
+            height: p["ImageHeight"].as_i64().unwrap_or(0),
+            format: p["ImageFormat"].as_str().map_or_else(|| img.ext(), str::to_string),
+        })
+    }
+}
+
+/// The headers of an AWS Signature V4 (`AWS4-HMAC-SHA256`) request to ImageX in
+/// `cn-north-1`, as the page signs them: `x-amz-date`, `x-amz-security-token` and, with
+/// a body, `x-amz-content-sha256`. The host is not signed.
+fn sigv4(token: &UploadToken, method: &str, query: &[(&str, String)], body: Option<&str>, now: u64) -> Vec<(&'static str, String)> {
+    let amz_date = amz_date(now);
+    let date = &amz_date[..8];
+    let payload_hash = hex::encode(Sha256::digest(body.unwrap_or("").as_bytes()));
+    let mut headers = vec![("x-amz-date", amz_date.clone()), ("x-amz-security-token", token.session_token.clone())];
+    if body.is_some() {
+        headers.insert(0, ("x-amz-content-sha256", payload_hash.clone()));
+    }
+    let mut pairs: Vec<(String, String)> = query.iter().map(|(k, v)| (uri_encode(k), uri_encode(v))).collect();
+    pairs.sort();
+    let canonical_query = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join("&");
+    let canonical_headers: String = headers.iter().map(|(k, v)| format!("{k}:{}\n", v.trim())).collect();
+    let signed_headers = headers.iter().map(|(k, _)| *k).collect::<Vec<_>>().join(";");
+    let canonical = format!("{method}\n/top/v1\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}");
+    let scope = format!("{date}/cn-north-1/imagex/aws4_request");
+    let to_sign = format!("AWS4-HMAC-SHA256\n{amz_date}\n{scope}\n{}", hex::encode(Sha256::digest(canonical.as_bytes())));
+    let key = signing_key(&token.secret_key, date, "cn-north-1", "imagex");
+    let signature = hex::encode(hmac_sha256(&key, to_sign.as_bytes()));
+    headers.push((
+        "authorization",
+        format!(
+            "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={signature}",
+            token.access_key
+        ),
+    ));
+    headers
+}
+
+/// SigV4's key for one day, region and service.
+fn signing_key(secret: &str, date: &str, region: &str, service: &str) -> Vec<u8> {
+    let mut key = format!("AWS4{secret}").into_bytes();
+    for part in [date, region, service, "aws4_request"] {
+        key = hmac_sha256(&key, part.as_bytes());
+    }
+    key
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC takes a key of any length");
+    mac.update(data);
+    mac.finalize().into_bytes().to_vec()
+}
+
+/// RFC 3986 encoding of everything but the unreserved characters, as SigV4 wants.
+fn uri_encode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => (b as char).to_string(),
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+/// `YYYYMMDDTHHMMSSZ` in UTC for Unix seconds `t`.
+fn amz_date(t: u64) -> String {
+    let (days, secs) = (t / 86_400, t % 86_400);
+    // Howard Hinnant's days-to-civil.
+    let z = days as i64 + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}{m:02}{d:02}T{:02}{:02}{:02}Z", secs / 3600, secs % 3600 / 60, secs % 60)
+}
+
+/// A reply cut short for an error message.
+fn short(v: &Value) -> String {
+    v.to_string().chars().take(200).collect()
 }
 
 fn query_params(ms_token: Option<&str>) -> Vec<(&'static str, String)> {
@@ -150,15 +382,32 @@ fn query_params(ms_token: Option<&str>) -> Vec<(&'static str, String)> {
     params
 }
 
-fn request_body(query: &str, conversation_id: Option<&str>, local_conversation_id: &str, bot_id: Option<&str>) -> Value {
+fn request_body(
+    query: &str,
+    images: &[UploadedImage],
+    conversation_id: Option<&str>,
+    local_conversation_id: &str,
+    bot_id: Option<&str>,
+) -> Value {
     let is_new = conversation_id.is_none();
     let content = json!({ "text": query }).to_string();
+    let attachments: Vec<Value> = images
+        .iter()
+        .map(|img| {
+            json!({
+                "type": "image",
+                "key": img.uri,
+                "extra": {"refer_types": "overall"},
+                "identifier": uuid::Uuid::new_v4().to_string(),
+            })
+        })
+        .collect();
     let mut body = json!({
         "messages": [
             {
                 "content": content,
                 "content_type": 2001,
-                "attachments": [],
+                "attachments": attachments,
                 "references": [],
             }
         ],
@@ -390,14 +639,14 @@ mod tests {
 
     #[test]
     fn request_body_shapes_first_turn_and_followup() {
-        let first = request_body("你好", None, "local_1", None);
+        let first = request_body("你好", &[], None, "local_1", None);
         assert_eq!(first["conversation_id"], "0");
         assert_eq!(first["completion_option"]["need_create_conversation"], true);
         assert!(first.get("bot_id").is_none());
         let content: Value = serde_json::from_str(first["messages"][0]["content"].as_str().unwrap()).unwrap();
         assert_eq!(content["text"], "你好");
 
-        let next = request_body("举个例子", Some("conv_42"), "local_1", Some("7338286299411103781"));
+        let next = request_body("举个例子", &[], Some("conv_42"), "local_1", Some("7338286299411103781"));
         assert_eq!(next["conversation_id"], "conv_42");
         assert_eq!(next["completion_option"]["need_create_conversation"], false);
         assert_eq!(next["bot_id"], "7338286299411103781");
@@ -536,6 +785,81 @@ mod tests {
             .unwrap();
         let (_, cid2, _) = zero_turn.finish().unwrap();
         assert_eq!(cid2.as_deref(), Some("987654321"));
+    }
+
+    /// The example in AWS's "Create a signing key" documentation.
+    #[test]
+    fn signing_key_matches_aws_example() {
+        let key = signing_key("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY", "20120215", "us-east-1", "iam");
+        assert_eq!(hex::encode(key), "f4780e2d9f65fa895f9c67b32ce1baf0b0d8a43505a000a1a9e090d414db404d");
+    }
+
+    #[test]
+    fn formats_amz_dates() {
+        assert_eq!(amz_date(0), "19700101T000000Z");
+        // 2026-12-25 08:07:55 UTC, the `x-amz-date` of a captured ApplyImageUpload.
+        assert_eq!(amz_date(1_798_186_075), "20261225T080755Z");
+        assert_eq!(amz_date(951_782_400), "20000229T000000Z");
+    }
+
+    #[test]
+    fn signs_imagex_requests_as_the_page_does() {
+        let token = UploadToken {
+            service_id: "a9rns2rl98".into(),
+            access_key: "test-access".into(),
+            secret_key: "test-secret".into(),
+            session_token: "test-session".into(),
+        };
+        let query = [("Action", "ApplyImageUpload".to_string()), ("Version", "2018-08-01".to_string())];
+        let get = sigv4(&token, "GET", &query, None, 1_798_186_075);
+        let names: Vec<&str> = get.iter().map(|(k, _)| *k).collect();
+        assert_eq!(names, ["x-amz-date", "x-amz-security-token", "authorization"]);
+        let auth = &get[2].1;
+        assert!(auth.starts_with("AWS4-HMAC-SHA256 Credential=test-access/20261225/cn-north-1/imagex/aws4_request, "));
+        assert!(auth.contains("SignedHeaders=x-amz-date;x-amz-security-token, Signature="));
+
+        let post = sigv4(&token, "POST", &query, Some("{}"), 1_798_186_075);
+        assert_eq!(post[0], ("x-amz-content-sha256", hex::encode(Sha256::digest(b"{}"))));
+        assert!(post[3].1.contains("SignedHeaders=x-amz-content-sha256;x-amz-date;x-amz-security-token,"));
+        // The signature covers the query: another value signs differently.
+        let other = sigv4(&token, "GET", &[("Action", "Other".to_string())], None, 1_798_186_075);
+        assert_ne!(get[2].1, other[2].1);
+    }
+
+    #[test]
+    fn reads_upload_replies() {
+        // The shapes of captured replies (December 2026), with the keys replaced.
+        let prepare = json!({"code": 0, "msg": "", "data": {"service_id": "a9rns2rl98", "upload_path_prefix": "rc/pc/bot-chat", "upload_host": "imagex.bytedanceapi.com", "upload_auth_token": {"access_key": "AK", "secret_key": "SK", "session_token": "ST", "expired_time": "2026-12-25T17:07:56+08:00"}}});
+        let token = UploadToken::from_reply(&prepare).unwrap();
+        assert_eq!((token.service_id.as_str(), token.session_token.as_str()), ("a9rns2rl98", "ST"));
+        assert!(UploadToken::from_reply(&json!({"code": 0, "data": {}})).is_err());
+
+        let commit = json!({"ResponseMetadata": {"Action": "CommitImageUpload"}, "Result": {"Results": [{"Uri": "tos-cn-i-a9rns2rl98/bee23c266f6c4f3f870cea065fbbb7c1.png", "UriStatus": 2000}], "PluginResult": [{"ImageUri": "tos-cn-i-a9rns2rl98/bee23c266f6c4f3f870cea065fbbb7c1.png", "ImageWidth": 400, "ImageHeight": 300, "ImageFormat": "png", "ImageSize": 1606}]}});
+        let img = Image { name: "shapes.png".into(), bytes: vec![] };
+        let up = UploadedImage::from_commit(&commit, &img).unwrap();
+        assert_eq!(
+            up,
+            UploadedImage {
+                name: "shapes.png".into(),
+                uri: "tos-cn-i-a9rns2rl98/bee23c266f6c4f3f870cea065fbbb7c1.png".into(),
+                width: 400,
+                height: 300,
+                format: "png".into(),
+            }
+        );
+        assert!(UploadedImage::from_commit(&json!({"Result": {"Results": []}}), &img).is_err());
+    }
+
+    #[test]
+    fn request_body_attaches_uploaded_images() {
+        let img = UploadedImage { name: "a.png".into(), uri: "tos-cn-i-x/abc.png".into(), width: 1, height: 1, format: "png".into() };
+        let body = request_body("图片里是什么", &[img], None, "local_1", None);
+        let att = &body["messages"][0]["attachments"][0];
+        assert_eq!(att["type"], "image");
+        assert_eq!(att["key"], "tos-cn-i-x/abc.png");
+        assert_eq!(att["extra"]["refer_types"], "overall");
+        assert!(att["identifier"].as_str().is_some_and(|s| !s.is_empty()));
+        assert_eq!(request_body("q", &[], None, "l", None)["messages"][0]["attachments"], json!([]));
     }
 
     #[test]

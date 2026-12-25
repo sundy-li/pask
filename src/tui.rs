@@ -24,7 +24,7 @@ use ratatui::{
 use unicode_width::UnicodeWidthChar;
 
 use crate::{
-    Answer, Channel, Clients,
+    Answer, Channel, Clients, Image,
     config::{ColorMode, ThemeConfig},
     markdown::{self, MdLine},
     syntax,
@@ -134,7 +134,11 @@ impl Theme {
     }
 }
 
-pub async fn run(mut clients: Clients, first: Option<String>, live: bool, sources: bool, theme: Theme) -> Result<()> {
+pub async fn run(
+    mut clients: Clients,
+    first: Option<String>,
+    images: Vec<Image>,
+    live: bool, sources: bool, theme: Theme) -> Result<()> {
     // crossterm drops every color when NO_COLOR is set; the theme has the last word.
     crossterm::style::Colored::set_ansi_color_disabled(!theme.color);
     let app = RefCell::new(App::new(&clients.channels(), live, sources, theme));
@@ -151,7 +155,7 @@ pub async fn run(mut clients: Clients, first: Option<String>, live: bool, source
         let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES;
         let _ = crossterm::execute!(stdout(), PushKeyboardEnhancementFlags(flags));
     }
-    let r = event_loop(&mut term, &mut clients, first, &app).await;
+    let r = event_loop(&mut term, &mut clients, first, images, &app).await;
     if enhanced {
         let _ = crossterm::execute!(stdout(), PopKeyboardEnhancementFlags);
     }
@@ -164,6 +168,7 @@ async fn event_loop(
     term: &mut DefaultTerminal,
     clients: &mut Clients,
     first: Option<String>,
+    mut images: Vec<Image>,
     app: &RefCell<App>,
 ) -> Result<()> {
     let mut events = EventStream::new();
@@ -188,7 +193,9 @@ async fn event_loop(
                     }
                 }
                 _ => {
-                    if ask_turn(term, &mut events, clients, &q, app).await? {
+                    // `--image` goes with the first question only.
+                    let images = std::mem::take(&mut images);
+                    if ask_turn(term, &mut events, clients, &q, &images, app).await? {
                         return Ok(());
                     }
                 }
@@ -212,12 +219,13 @@ async fn ask_turn(
     events: &mut EventStream,
     clients: &mut Clients,
     q: &str,
+    images: &[Image],
     app: &RefCell<App>,
 ) -> Result<bool> {
     app.borrow_mut().begin(q);
     let only = app.borrow().solo_channel();
     let on_delta = |ch, d: &str| app.borrow_mut().delta(ch, d);
-    let mut tasks = clients.ask_each(q, &on_delta, only);
+    let mut tasks = clients.ask_each(q, images, &on_delta, only);
     // Deltas arrive inside the channel futures; redraw on a timer to show them.
     let mut tick = tokio::time::interval(Duration::from_millis(50));
     let mut quit = false;

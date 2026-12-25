@@ -62,6 +62,12 @@ These commands work in both views:
 
 A channel that cannot connect (not logged in, network error) still gets its column or its `error` event, and answers every question with the reason, such as ``not logged in to Kimi; run `pask login kimi` to log in (opens https://www.kimi.com/)``.
 
+`--image PATH` (repeatable) sends images with the first question. Only 豆包 takes images so far; the other channels answer that question with an error instead of answering it without the images. 元宝's upload endpoint needs the page's device fingerprint (see [元宝](#元宝)), so it gets no images.
+
+```bash
+pask -c doubao --image photo.jpg -q 图片里是什么？
+```
+
 ## TUI
 
 The TUI shows one column per channel side by side, with an input box below for follow-ups. Answers stream into their columns as they arrive; with `-o text`, each answer shows only when it is complete.
@@ -279,6 +285,8 @@ These requests were captured from the so.qq.com page with Chrome.
 
 The `ext.uskey`, `ext.h38` and `ext.h42` fingerprint fields can be empty. But `ext` must keep the shape the page sends: a minimal `ext` gets `anti_crawl: verify` (captcha).
 
+Images (captured December 2026, not implemented): the page uploads each picked image with `POST https://lizhiassistant.search.qq.com/browser_aimode/aimode/media_upload`, multipart fields `file`, `uid`, `verify` (signed over the `uid` instead of the query), `media_type: image`, `trace_id` (a UUID) and `ext` (the query's `ext` without `regen_query_id`, `neo_sphere`, `need_dsh` and `guid`, `page_uid` empty). The reply is `{"ret_code":0,"data":{"url":"https://lizhicdn.search.qq.com/cdn/aimode/...png",...}}`, and `query_get` then carries `ext.media_info: [{"media_type":"image","media_url":<url>,"source":"internal"}]`; the answer comes from `model: yuanbao_vlm`. Unlike `query_get`, the upload checks the fingerprint fields: with them empty it answers `anti_crawl: verify` (`请完成安全验证后重试`), and with another session's values `1007 reject`. They come from the page's scripts, so pask does not upload to 元宝. A `media_url` that is a `data:` URI is ignored.
+
 ### 秘塔
 
 These requests were captured from the metaso.cn page with a logged-out Chrome.
@@ -371,7 +379,13 @@ Captured from a guest session (December 2026), following [Gemini-API](https://gi
    - `2003`: end of stream.
    - `2005`: stream error.
    - `event: gateway-error` or a JSON error body with code `710012000` / `710012001` means the login expired; `710022002` / `710022004` means risk-control verification is required.
-4. Multi-turn: send the returned `conversation_id` (and `bot_id`, if present) with `completion_option.need_create_conversation = false`.
+4. Multi-turn: send the returned `conversation_id` (and `bot_id`, if present) with `completion_option.need_create_conversation = false`. As of December 2026 the server answers every turn with `conversation_id: "0"` (in the `2002` event and in each chunk), even with a `bot_id`, so each question starts afresh and follow-ups do not see earlier turns. The web page now uses `POST /chat/completion` (a `content_block` message format, `SSE_ACK` with the conversation id), which answers pask's requests without the page's `a_bogus` signature with `710022004 rate limited`.
+5. Images (`--image`, the GUI's image button) go to ImageX first, as the page uploads them:
+   - `POST /alice/resource/prepare_upload` (the query parameters above) with `{"tenant_id":"5","scene_id":"5","resource_type":2}` returns `data.service_id` and `data.upload_auth_token` = `{access_key, secret_key, session_token}`, a temporary key valid for an hour.
+   - `GET https://www.doubao.com/top/v1?Action=ApplyImageUpload&Version=2018-08-01&ServiceId=…&NeedFallback=true&FileSize=N&FileExtension=.png&s=<random>` (the page's proxy of `imagex.bytedanceapi.com`), signed with AWS Signature V4: `AWS4-HMAC-SHA256`, region `cn-north-1`, service `imagex`, signed headers `x-amz-date;x-amz-security-token` (the session token), path `/top/v1`. The reply's `Result.UploadAddress` has `StoreInfos[0].StoreUri` and `.Auth`, `UploadHosts[0]` and `SessionKey`.
+   - `POST https://<UploadHost>/upload/v1/<StoreUri>` with the bytes, `Authorization: <Auth>`, `Content-CRC32: <crc32 hex>` and `Content-Type: application/octet-stream`. The reply is `{"code":2000,...}`.
+   - `POST /top/v1?Action=CommitImageUpload&Version=2018-08-01&ServiceId=…` with `{"SessionKey": ...}`, signed the same way plus `x-amz-content-sha256`. `Result.Results[0].Uri` is the image's key (`tos-cn-i-<service>/<hash>.png`), and `Result.PluginResult[0]` its size and format.
+   - The message then carries `attachments: [{"type":"image","key":<Uri>,"extra":{"refer_types":"overall"},"identifier":<uuid>}]`. The page also calls `/alice/message/pre_handle_v2_without_conv` with the key before sending; the answer comes without it.
 
 ### DeepSeek (not implemented)
 

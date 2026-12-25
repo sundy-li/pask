@@ -13,6 +13,7 @@ Cross-platform native desktop GUI for `pask` built with [Native Shell (NSH)](htt
   - **Copy** copies a column's latest Markdown answer; **New Chat** (`/new`) resets all conversations; **Stop** (`Esc`) cancels in-flight answers.
   - **Logins** drawer displays per-channel login state and triggers `pask login <channel>` / logout directly from the GUI.
   - **Theme** cycles System / Light / Dark appearance.
+- **Images**: the picture button next to the input (desktop and mobile) opens the system's photo picker; up to 4 images (scaled to 1600 px on the long side) wait as thumbnails above the input, each with × to remove it, and go with the next question. Only 豆包 takes them; other channels answer that question with “暂不支持图片”. The web build has no image button.
 
 ## Running locally
 
@@ -87,7 +88,7 @@ nsh run --target web                     # dev server with hot reload, http://12
 
 # Serve the site together with the channel backend:
 cargo build --release -p pask-gui --bin pask-web
-../../target/release/pask-web --dir .nsh/out/Pask --port 8787
+../target/release/pask-web --dir .nsh/out/Pask --port 8787
 # open http://127.0.0.1:8787/
 ```
 

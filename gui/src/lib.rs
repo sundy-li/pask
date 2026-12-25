@@ -8,6 +8,7 @@
 //! - Anchored bottom composer with aligned primary Ask/Stop CTA and clear keyboard hints
 
 pub mod android_cookies;
+pub mod attach;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod backend;
 #[cfg(target_arch = "wasm32")]
@@ -27,7 +28,7 @@ use nsh_base::text_view::{MarkdownOptions, TextViewLinks, text_view};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::platform::Os;
 use nsh_core::prelude::*;
-use pask_cli::{Channel, LoginState, config};
+use pask_cli::{Channel, Image, LoginState, config};
 
 use backend::{BackendCmd, BackendEvent, BackendHandle, spawn_backend};
 use palette::Palette;
@@ -149,6 +150,8 @@ pub fn App() -> impl IntoElement {
     let layout_env_override: Option<String> = std::env::var("PASK_GUI_LAYOUT").ok();
 
     let input_text: Signal<String> = signal(String::new());
+    // Images attached to the next question (`attach`).
+    let attachments: Signal<Vec<Image>> = signal(Vec::new());
     let history: Signal<Vec<String>> = signal(Vec::new());
     let history_idx: Signal<Option<usize>> = signal(None);
     let draft_before_history: Signal<String> = signal(String::new());
@@ -255,12 +258,19 @@ pub fn App() -> impl IntoElement {
                 }
             });
 
+            let images = attachments.get();
+            attachments.set(Vec::new());
+            let image_uris: Vec<String> = images.iter().map(attach::data_uri).collect();
+
             let next_id = turn_counter.get() + 1;
             turn_counter.set(next_id);
             let now = Instant::now();
             turn_started.set(Some(now));
             answering.set(true);
             notice.set(None);
+            if !images.is_empty() && !targets.iter().any(|ch| ch.supports_images()) {
+                notice.set(Some("图片目前只能发给豆包，其他渠道会回答“暂不支持图片”".into()));
+            }
 
             columns.update(|map| {
                 for &ch in &targets {
@@ -275,6 +285,7 @@ pub fn App() -> impl IntoElement {
                             error: None,
                             sources: None,
                             related: Vec::new(),
+                            images: image_uris.clone(),
                         });
                     }
                 }
@@ -282,6 +293,7 @@ pub fn App() -> impl IntoElement {
 
             backend.send(BackendCmd::Ask {
                 question: q,
+                images,
                 channels: targets,
             });
         }
@@ -939,11 +951,16 @@ pub fn App() -> impl IntoElement {
                     .border_t_1()
                     .border_color(move || pal().border)
                     .bg(move || pal().surface)
+                    .child(attach::preview_strip(attachments))
                     .child(
                         view()
                             .flex_row()
                             .items_end()
                             .gap(px(10.0))
+                            .child(when(
+                                || attach::ENABLED,
+                                move || attach::image_button("image-button", attachments, notice, 44.0),
+                            ))
                             .child(
                                 view()
                                     .flex_1()
@@ -1070,6 +1087,7 @@ pub fn App() -> impl IntoElement {
         show_login_panel,
         show_history_panel,
         input_text,
+        attachments,
         history,
         answering,
         notice,
@@ -1454,12 +1472,18 @@ fn channel_column_view(
                                     // Question header band
                                     .child(
                                         view()
+                                            .flex_col()
+                                            .gap(px(6.0))
                                             .px(px(12.0))
                                             .py(px(8.0))
                                             .rounded(px(8.0))
                                             .border_1()
                                             .border_color(move || pal().border_subtle)
                                             .bg(move || pal().surface_recessed)
+                                            .child(when(
+                                                move || !turn_sig.get().images.is_empty(),
+                                                move || attach::sent_images(turn_sig.get().images, 72.0),
+                                            ))
                                             .child(
                                                 text_view()
                                                     .markdown(move || {

@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use pask_cli::{Answer, Channel, Clients, LoginState, channel_login_status, config, connect_channel, login};
+use pask_cli::{Answer, Channel, Clients, Image, LoginState, channel_login_status, config, connect_channel, login};
 use tokio::sync::mpsc;
 
 /// Commands sent from the UI to the background worker.
@@ -14,6 +14,7 @@ use tokio::sync::mpsc;
 pub enum BackendCmd {
     Ask {
         question: String,
+        images: Vec<Image>,
         channels: Vec<Channel>,
     },
     Stop,
@@ -169,9 +170,9 @@ async fn worker_loop(
                 let _ = ev_tx.send(BackendEvent::LoginFinished { channel: ch, result: res });
             }
             BackendCmd::Stop => {}
-            BackendCmd::Ask { question, channels } => {
+            BackendCmd::Ask { question, images, channels } => {
                 if mock_mode {
-                    run_mock_turn(&question, &channels, &mut mock_turns, &mut cmd_rx, &ev_tx).await;
+                    run_mock_turn(&question, images.len(), &channels, &mut mock_turns, &mut cmd_rx, &ev_tx).await;
                     continue;
                 }
 
@@ -210,7 +211,7 @@ async fn worker_loop(
                 };
 
                 let mut remaining: Vec<Channel> = channels.clone();
-                let mut tasks = clients.ask_selected(&question, &on_delta, &channels);
+                let mut tasks = clients.ask_selected(&question, &images, &on_delta, &channels);
                 let mut stopped = false;
 
                 loop {
@@ -254,6 +255,7 @@ async fn worker_loop(
 
 async fn run_mock_turn(
     question: &str,
+    images: usize,
     channels: &[Channel],
     turns: &mut HashMap<Channel, usize>,
     cmd_rx: &mut mpsc::UnboundedReceiver<BackendCmd>,
@@ -263,7 +265,10 @@ async fn run_mock_turn(
     let mut chunks: Vec<(Channel, Vec<String>, Answer)> = Vec::new();
     for &ch in channels {
         let turn_no = turns.entry(ch).and_modify(|n| *n += 1).or_insert(1);
-        let text = mock_answer_for(ch, question, *turn_no);
+        let mut text = mock_answer_for(ch, question, *turn_no);
+        if images > 0 {
+            text.insert_str(0, &format!("收到 {images} 张图片。\n\n"));
+        }
         let parts: Vec<String> = text.split_inclusive('\n').map(str::to_string).collect();
         let ans = Answer {
             text,

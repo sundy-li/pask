@@ -66,6 +66,36 @@ pub struct Answer {
     pub sources: Option<String>,
 }
 
+/// An image attached to a question.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Image {
+    /// File name, as the sites show it; its extension gives the format.
+    pub name: String,
+    pub bytes: Vec<u8>,
+}
+
+impl Image {
+    /// The file extension in lowercase (`png`), `jpg` when there is none.
+    pub fn ext(&self) -> String {
+        match self.name.rsplit_once('.') {
+            Some((_, e)) if !e.is_empty() => e.to_ascii_lowercase(),
+            _ => "jpg".into(),
+        }
+    }
+
+    /// The MIME type from the extension.
+    pub fn mime(&self) -> &'static str {
+        match self.ext().as_str() {
+            "png" => "image/png",
+            "gif" => "image/gif",
+            "webp" => "image/webp",
+            "heic" => "image/heic",
+            "bmp" => "image/bmp",
+            _ => "image/jpeg",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, ValueEnum, serde::Deserialize, serde::Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Channel {
@@ -136,6 +166,11 @@ impl Channel {
     /// Whether this channel requires a saved login/session before answering.
     pub fn requires_login(self) -> bool {
         matches!(self, Channel::Kimi | Channel::Kagi | Channel::Gpt | Channel::Doubao)
+    }
+
+    /// Whether this channel can take images with a question.
+    pub fn supports_images(self) -> bool {
+        matches!(self, Channel::Doubao)
     }
 }
 
@@ -345,11 +380,12 @@ impl Clients {
         m.into()
     }
 
-    /// Starts asking `q` on every channel, or only on `only`. Each future yields one
-    /// channel's answer; text goes to `on_delta` as it arrives.
+    /// Starts asking `q` (with `images`) on every channel, or only on `only`. Each future
+    /// yields one channel's answer; text goes to `on_delta` as it arrives.
     pub fn ask_each<'a>(
         &'a mut self,
         q: &'a str,
+        images: &'a [Image],
         on_delta: &'a dyn Fn(Channel, &str),
         only: Option<Channel>,
     ) -> FuturesUnordered<Pending<'a>> {
@@ -357,20 +393,33 @@ impl Clients {
             Some(ch) => vec![ch],
             None => Channel::ALL.to_vec(),
         };
-        self.ask_selected(q, on_delta, &selected)
+        self.ask_selected(q, images, on_delta, &selected)
     }
 
-    /// Starts asking `q` on the channels in `selected`.
+    /// Starts asking `q` (with `images`) on the channels in `selected`. Channels that
+    /// cannot take images answer with an error instead of the question without them.
     pub fn ask_selected<'a>(
         &'a mut self,
         q: &'a str,
+        images: &'a [Image],
         on_delta: &'a dyn Fn(Channel, &str),
         selected: &[Channel],
     ) -> FuturesUnordered<Pending<'a>> {
         let tasks: FuturesUnordered<Pending> = FuturesUnordered::new();
-        let asked = |ch: Channel| selected.contains(&ch);
+        let asked = |ch: Channel| selected.contains(&ch) && (images.is_empty() || ch.supports_images());
+        // Channels asked with images they cannot take, worked out before the borrows below.
+        let refused: Vec<Channel> = if images.is_empty() {
+            Vec::new()
+        } else {
+            self.channels().into_iter().filter(|ch| selected.contains(ch) && !ch.supports_images()).collect()
+        };
+        for ch in refused {
+            let why = format!("{} 暂不支持图片，图片目前只能发给豆包", ch.label());
+            tasks.push(Box::pin(async move { (ch, Err(anyhow::anyhow!(why))) }));
+        }
         if let Some(c) = self.qq.as_mut().filter(|_| asked(Channel::Qq)) {
-            tasks.push(Box::pin(async move { (Channel::Qq, c.ask(q, &mut |d| on_delta(Channel::Qq, d)).await) }));
+            let ch = Channel::Qq;
+            tasks.push(Box::pin(async move { (ch, c.ask(q, &mut |d| on_delta(ch, d)).await) }));
         }
         if let Some(c) = self.metaso.as_mut().filter(|_| asked(Channel::Metaso)) {
             let ch = Channel::Metaso;
@@ -398,7 +447,7 @@ impl Clients {
         }
         if let Some(c) = self.doubao.as_mut().filter(|_| asked(Channel::Doubao)) {
             let ch = Channel::Doubao;
-            tasks.push(Box::pin(async move { (ch, c.ask(q, &mut |d| on_delta(ch, d)).await) }));
+            tasks.push(Box::pin(async move { (ch, c.ask(q, images, &mut |d| on_delta(ch, d)).await) }));
         }
         for (ch, why) in self.failed.iter().filter(|(ch, _)| asked(*ch)) {
             let (ch, why) = (*ch, why.clone());
@@ -417,8 +466,35 @@ mod tests {
     fn ask_each_can_ask_one_channel() {
         let mut c = Clients { failed: vec![(Channel::Qq, "a".into()), (Channel::Kimi, "b".into())], ..Default::default() };
         let on_delta = |_: Channel, _: &str| {};
-        assert_eq!(c.ask_each("q", &on_delta, None).len(), 2);
-        assert_eq!(c.ask_each("q", &on_delta, Some(Channel::Kimi)).len(), 1);
-        assert_eq!(c.ask_each("q", &on_delta, Some(Channel::Glm)).len(), 0);
+        assert_eq!(c.ask_each("q", &[], &on_delta, None).len(), 2);
+        assert_eq!(c.ask_each("q", &[], &on_delta, Some(Channel::Kimi)).len(), 1);
+        assert_eq!(c.ask_each("q", &[], &on_delta, Some(Channel::Glm)).len(), 0);
+    }
+
+    #[test]
+    fn channels_without_image_support_refuse_images() {
+        let mut c = Clients { failed: vec![(Channel::Kimi, "b".into())], ..Default::default() };
+        let on_delta = |_: Channel, _: &str| {};
+        let images = [Image { name: "a.png".into(), bytes: vec![1] }];
+        let answers = collect(c.ask_each("q", &images, &on_delta, None));
+        assert_eq!(answers.len(), 1);
+        let (ch, r) = &answers[0];
+        assert_eq!(*ch, Channel::Kimi);
+        assert!(format!("{:#}", r.as_ref().unwrap_err()).contains("暂不支持图片"));
+    }
+
+    /// Runs the answers to completion.
+    fn collect(tasks: FuturesUnordered<Pending<'_>>) -> Vec<(Channel, Result<Answer>)> {
+        use futures_util::StreamExt;
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(tasks.collect())
+    }
+
+    #[test]
+    fn image_format_comes_from_the_name() {
+        let img = |n: &str| Image { name: n.into(), bytes: vec![] };
+        assert_eq!(img("a.PNG").ext(), "png");
+        assert_eq!(img("a.PNG").mime(), "image/png");
+        assert_eq!(img("photo").ext(), "jpg");
+        assert_eq!(img("x.jpeg").mime(), "image/jpeg");
     }
 }
