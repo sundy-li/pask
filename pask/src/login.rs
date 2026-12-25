@@ -144,6 +144,17 @@ pub fn site(ch: Channel) -> Option<Site> {
             script: None,
             plain: true,
         }),
+        Channel::Doubao => Some(Site {
+            url: "https://www.doubao.com/chat/",
+            domain: "doubao.com",
+            origin: "https://www.doubao.com",
+            storage: &[],
+            need_cookies: &["sessionid"],
+            need_storage: &[],
+            logged_in: any_session,
+            script: None,
+            plain: false,
+        }),
         Channel::Qq => None,
     }
 }
@@ -614,7 +625,7 @@ mod tests {
 
     #[test]
     fn every_login_channel_has_a_site() {
-        for ch in [Channel::Kimi, Channel::Metaso, Channel::Kagi, Channel::Glm, Channel::Gpt, Channel::Gemini] {
+        for ch in [Channel::Kimi, Channel::Metaso, Channel::Kagi, Channel::Glm, Channel::Gpt, Channel::Gemini, Channel::Doubao] {
             let s = site(ch).unwrap();
             assert!(s.url.starts_with(s.origin) || s.url.contains(s.domain));
             assert!(!s.need_cookies.is_empty() || !s.need_storage.is_empty());
