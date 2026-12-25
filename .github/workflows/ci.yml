@@ -29,6 +29,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: pask
+      - name: Install GTK 4 development files
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang
       - name: cargo test --workspace
         run: cargo test --workspace
       # The GUI and CLI already carry clippy warnings, so this reports them without failing.
@@ -67,8 +69,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: pask
-      - name: Install clang for the WebAssembly runtime
-        run: sudo apt-get update && sudo apt-get install -y clang
+      - name: Install GTK 4 development files
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang
       - uses: native-shell/setup-nsh@v1
         with:
           version: "0.11.0"
@@ -111,7 +113,8 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - uses: android-actions/setup-android@v3
+      # The runner image ships the Android SDK and sdkmanager; android-actions/setup-android@v3
+      # fails here because it installs the retired "tools" package.
       - name: Install Android SDK packages
         run: sdkmanager "platforms;android-36" "build-tools;35.0.1"
       - uses: native-shell/setup-nsh@v1
