@@ -7,13 +7,23 @@
 //! `sessions/<channel>.json`, and closes the window. The profile keeps the login, so a
 //! later `pask login` for an expired session often finishes without typing anything.
 
+#[cfg(not(target_arch = "wasm32"))]
 use std::path::{Path, PathBuf};
+#[cfg(not(target_arch = "wasm32"))]
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
+#[cfg(not(target_arch = "wasm32"))]
+use std::time::{Duration, Instant};
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::Result;
+#[cfg(not(target_arch = "wasm32"))]
+use anyhow::{Context, anyhow, bail};
+#[cfg(not(target_arch = "wasm32"))]
 use futures_util::{SinkExt, StreamExt};
-use serde_json::{Value, json};
+use serde_json::Value;
+#[cfg(not(target_arch = "wasm32"))]
+use serde_json::json;
+#[cfg(not(target_arch = "wasm32"))]
 use tokio_tungstenite::tungstenite::Message;
 
 use crate::Channel;
@@ -24,6 +34,9 @@ pub struct Site {
     pub url: &'static str,
     /// Cookies of this domain and its subdomains are saved.
     pub domain: &'static str,
+    /// URLs queried via Android CookieManager.getCookie(url) to capture all cookies
+    /// (including HttpOnly cookies) across the channel's auth and app origins.
+    pub cookie_urls: &'static [&'static str],
     /// localStorage keys saved from pages of `origin`.
     pub storage: &'static [&'static str],
     pub origin: &'static str,
@@ -79,6 +92,7 @@ pub fn site(ch: Channel) -> Option<Site> {
         Channel::Kimi => Some(Site {
             url: "https://www.kimi.com/",
             domain: "kimi.com",
+            cookie_urls: &["https://www.kimi.com/", "https://kimi.com/", "https://kimi.moonshot.cn/"],
             origin: "https://www.kimi.com",
             storage: &["access_token", "refresh_token"],
             need_cookies: &[],
@@ -90,6 +104,7 @@ pub fn site(ch: Channel) -> Option<Site> {
         Channel::Glm => Some(Site {
             url: "https://chatglm.cn/",
             domain: "chatglm.cn",
+            cookie_urls: &["https://chatglm.cn/", "https://www.chatglm.cn/"],
             origin: "https://chatglm.cn",
             // The tokens are tied to the page's device id.
             storage: &["chatglm-deid"],
@@ -102,6 +117,7 @@ pub fn site(ch: Channel) -> Option<Site> {
         Channel::Metaso => Some(Site {
             url: "https://metaso.cn/",
             domain: "metaso.cn",
+            cookie_urls: &["https://metaso.cn/", "https://www.metaso.cn/"],
             origin: "https://metaso.cn",
             storage: &[],
             need_cookies: &["uid", "sid"],
@@ -113,6 +129,7 @@ pub fn site(ch: Channel) -> Option<Site> {
         Channel::Kagi => Some(Site {
             url: "https://kagi.com/signin",
             domain: "kagi.com",
+            cookie_urls: &["https://kagi.com/"],
             origin: "https://kagi.com",
             storage: &[],
             need_cookies: &["kagi_session"],
@@ -124,6 +141,7 @@ pub fn site(ch: Channel) -> Option<Site> {
         Channel::Gpt => Some(Site {
             url: "https://chatgpt.com/auth/login",
             domain: "chatgpt.com",
+            cookie_urls: &["https://chatgpt.com/", "https://auth.openai.com/"],
             origin: "https://chatgpt.com",
             storage: &[],
             need_cookies: &[],
@@ -136,6 +154,7 @@ pub fn site(ch: Channel) -> Option<Site> {
         Channel::Gemini => Some(Site {
             url: "https://accounts.google.com/ServiceLogin?continue=https%3A%2F%2Fgemini.google.com%2Fapp",
             domain: "google.com",
+            cookie_urls: &["https://gemini.google.com/", "https://accounts.google.com/", "https://google.com/"],
             origin: "https://gemini.google.com",
             storage: &[],
             need_cookies: &["__Secure-1PSID", "__Secure-1PSIDTS"],
@@ -147,6 +166,7 @@ pub fn site(ch: Channel) -> Option<Site> {
         Channel::Doubao => Some(Site {
             url: "https://www.doubao.com/chat/",
             domain: "doubao.com",
+            cookie_urls: &["https://www.doubao.com/", "https://doubao.com/"],
             origin: "https://www.doubao.com",
             storage: &[],
             need_cookies: &["sessionid"],
@@ -159,6 +179,89 @@ pub fn site(ch: Channel) -> Option<Site> {
     }
 }
 
+
+/// Parses a `Cookie` header string (such as Android `CookieManager.getCookie(url)` or
+/// `document.cookie`) into `(name, value)` pairs. Preserves `=` inside values (e.g. JWT/base64).
+pub fn parse_cookie_header(header: &str) -> Vec<(String, String)> {
+    header
+        .split(';')
+        .filter_map(|part| {
+            let trimmed = part.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            let (k, v) = trimmed.split_once('=')?;
+            let k = k.trim();
+            let v = v.trim();
+            if k.is_empty() {
+                return None;
+            }
+            Some((k.to_string(), v.to_string()))
+        })
+        .collect()
+}
+
+/// Merges multiple `Cookie` header strings (e.g. from several origins of the same channel)
+/// into a deduplicated list of `(name, value)` pairs in deterministic order. Non-empty later
+/// values overwrite earlier ones with the same name.
+pub fn merge_cookie_headers<'a>(headers: impl IntoIterator<Item = &'a str>) -> Vec<(String, String)> {
+    let mut out: Vec<(String, String)> = Vec::new();
+    for header in headers {
+        for (k, v) in parse_cookie_header(header) {
+            if let Some(existing) = out.iter_mut().find(|(ek, _)| *ek == k) {
+                if !v.is_empty() {
+                    existing.1 = v;
+                }
+            } else {
+                out.push((k, v));
+            }
+        }
+    }
+    out
+}
+
+/// Formats `(name, value)` cookie pairs into a standard `Cookie` header string.
+pub fn format_cookie_header(cookies: &[(String, String)]) -> String {
+    cookies
+        .iter()
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// Returns true when `cookies` satisfies `site.need_cookies` and `site.logged_in`.
+pub fn cookies_ready(site: &Site, cookies: &[(String, String)]) -> bool {
+    let has_needed = site.need_cookies.iter().all(|need| {
+        cookies
+            .iter()
+            .any(|(k, v)| k == need && !v.is_empty())
+    });
+    has_needed && (site.logged_in)(cookies)
+}
+
+/// Returns true when `storage` contains every non-empty key required by `site.need_storage`.
+pub fn storage_ready(site: &Site, storage: &std::collections::BTreeMap<String, String>) -> bool {
+    site.need_storage
+        .iter()
+        .all(|need| storage.get(*need).is_some_and(|v| !v.is_empty()))
+}
+
+/// Builds a `Session` ready to be persisted with `config::save_session`.
+pub fn build_session(
+    cookies: &[(String, String)],
+    storage: std::collections::BTreeMap<String, String>,
+) -> Session {
+    let saved_at = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    Session {
+        cookie: format_cookie_header(cookies),
+        storage,
+        saved_at,
+    }
+}
+
 /// The hint shown when `ch` needs a login that is missing or expired.
 pub fn hint(ch: Channel) -> String {
     let url = site(ch).map_or("", |s| s.url);
@@ -167,10 +270,21 @@ pub fn hint(ch: Channel) -> String {
 
 /// Runs `pask login <ch>`. `flag` is `--browser` (a name or a path), `configured` is
 /// `[browser] path`.
+#[cfg(not(target_arch = "wasm32"))]
 pub async fn login(ch: Channel, flag: Option<&str>, configured: Option<&Path>) -> Result<()> {
     let Some(site) = site(ch) else {
         bail!("{} needs no login", ch.label());
     };
+    #[cfg(target_os = "android")]
+    {
+        let _ = (site, flag, configured);
+        bail!(
+            "{} 需要在桌面端浏览器登录。Android 端可直接使用免登录渠道（元宝、秘塔、智谱、Kimi）",
+            ch.label()
+        );
+    }
+    #[cfg(not(target_os = "android"))]
+    {
     let exe = find_browser(flag, configured)?;
     let profile = config::dir().join(profile_dir(&exe));
     config::create_private_dir(&profile)?;
@@ -217,6 +331,7 @@ pub async fn login(ch: Channel, flag: Option<&str>, configured: Option<&Path>) -
     let path = config::save_session(ch, &session)?;
     eprintln!("pask: logged in to {}; saved {}", ch.label(), path.display());
     Ok(())
+    }
 }
 
 /// Runs `pask logout <ch>`: forgets the saved session (the browser profile keeps its login).
@@ -229,6 +344,7 @@ pub fn logout(ch: Channel) -> Result<()> {
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 async fn wait_for_login(w: &mut Window, site: &Site, wait: Duration) -> Result<Session> {
     let deadline = Instant::now() + wait;
     loop {
@@ -258,6 +374,7 @@ async fn wait_for_login(w: &mut Window, site: &Site, wait: Duration) -> Result<S
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Opens `site.url` in a window without the DevTools port and waits until the user quits
 /// the browser or presses Enter; then stops the browser cleanly so the profile has the
 /// login on disk.
@@ -308,6 +425,7 @@ async fn plain_login(exe: &Path, profile: &Path, ch: Channel, site: &Site) -> Re
     Ok(())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Browsers `pask login` can drive: name, macOS bundle id, app path, Linux command names.
 /// ego lite is Chromium-based and takes the same `--user-data-dir` and
 /// `--remote-debugging-port` flags.
@@ -318,6 +436,7 @@ const BROWSERS: [(&str, &str, &str, &[&str]); 4] = [
     ("ego", "com.citrolabs.ego.lite", "ego lite.app/Contents/MacOS/ego lite", &[]),
 ];
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The browser to open, the first of: `--browser` (a name from [`BROWSERS`] or a path),
 /// `[browser] path`, the system default browser when it is one of [`BROWSERS`], and the
 /// first of [`BROWSERS`] installed.
@@ -350,6 +469,7 @@ fn find_browser(flag: Option<&str>, configured: Option<&Path>) -> Result<PathBuf
         .ok_or_else(|| anyhow!("no Chrome, Edge, Chromium or ego lite found; pass --browser or set [browser] path"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn installed(b: &(&str, &str, &str, &[&str])) -> Option<PathBuf> {
     let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default();
     for base in [PathBuf::from("/Applications"), home.join("Applications")] {
@@ -362,6 +482,7 @@ fn installed(b: &(&str, &str, &str, &[&str])) -> Option<PathBuf> {
     std::env::split_paths(&path).flat_map(|d| b.3.iter().map(move |n| d.join(n))).find(|p| p.is_file())
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The bundle id of the macOS default browser (the `https` handler), lowercased.
 fn default_browser_id() -> Option<String> {
     let home = std::env::var_os("HOME").map(PathBuf::from)?;
@@ -370,6 +491,7 @@ fn default_browser_id() -> Option<String> {
     https_handler(&serde_json::from_slice(&out.stdout).ok()?)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 fn https_handler(launch_services: &Value) -> Option<String> {
     launch_services["LSHandlers"]
         .as_array()?
@@ -379,6 +501,7 @@ fn https_handler(launch_services: &Value) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// pask's profile directory for `exe`. Chrome keeps the original `browser`; other browsers
 /// get their own, since Chrome and Edge must not share a profile.
 fn profile_dir(exe: &Path) -> String {
@@ -393,6 +516,7 @@ fn profile_dir(exe: &Path) -> String {
     if name == "chrome" { "browser".into() } else { format!("browser-{name}") }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A browser process with pask's profile, and a CDP connection to it.
 struct Window {
     /// `None` when pask attached to a browser started by an earlier `pask login`.
@@ -400,6 +524,7 @@ struct Window {
     cdp: Cdp,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Window {
     /// Attaches to the pask browser already running on `profile`, if any, and opens `url`
     /// in it. A login that failed earlier may have left it open, logged in.
@@ -475,8 +600,10 @@ impl Window {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 type Ws = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
+#[cfg(not(target_arch = "wasm32"))]
 /// A minimal CDP client: one request at a time, events ignored.
 #[derive(Default)]
 struct Cdp {
@@ -487,6 +614,7 @@ struct Cdp {
     sessions: Vec<(String, String)>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl Cdp {
     async fn call(&mut self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
         if self.ws.is_none() {
@@ -585,6 +713,7 @@ impl Cdp {
     }
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// The browser websocket URL from a `DevToolsActivePort` file (port, then path).
 fn devtools_url(port_file: &str) -> Option<String> {
     let (port, path) = port_file.split_once('\n')?;
@@ -592,6 +721,7 @@ fn devtools_url(port_file: &str) -> Option<String> {
     (!port.is_empty() && path.starts_with('/')).then(|| format!("ws://127.0.0.1:{port}{path}"))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 /// Name/value pairs of the cookies in a `Storage.getCookies` result that belong to `domain`.
 fn cookies_for(cookies: &Value, domain: &str) -> Vec<(String, String)> {
     cookies
@@ -670,5 +800,85 @@ mod tests {
         assert!(glm_logged_in(&token("eyJ0eXBlIjoiYWNjZXNzIn0")));
         assert!(!glm_logged_in(&token("not-base64!")), "an unreadable token is no login");
         assert!(!glm_logged_in(&[]));
+    }
+}
+
+
+#[cfg(test)]
+mod webview_cookie_tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn parse_cookie_header_preserves_equals_in_values() {
+        let parsed = parse_cookie_header(" sessionid=abc==; kagi_session=tok=123 ; empty=; =bad ; ; ");
+        assert_eq!(
+            parsed,
+            vec![
+                ("sessionid".to_string(), "abc==".to_string()),
+                ("kagi_session".to_string(), "tok=123".to_string()),
+                ("empty".to_string(), "".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn merge_cookie_headers_deduplicates_across_origins() {
+        let merged = merge_cookie_headers([
+            "__Secure-1PSID=aaa; SID=old",
+            "__Secure-1PSIDTS=bbb; SID=new; __Secure-1PSID=",
+        ]);
+        assert_eq!(
+            merged,
+            vec![
+                ("__Secure-1PSID".to_string(), "aaa".to_string()),
+                ("SID".to_string(), "new".to_string()),
+                ("__Secure-1PSIDTS".to_string(), "bbb".to_string()),
+            ]
+        );
+        assert_eq!(
+            format_cookie_header(&merged),
+            "__Secure-1PSID=aaa; SID=new; __Secure-1PSIDTS=bbb"
+        );
+    }
+
+    #[test]
+    fn cookies_ready_validates_doubao_gemini_and_chatgpt() {
+        let doubao = site(Channel::Doubao).unwrap();
+        assert!(!cookies_ready(&doubao, &[]));
+        assert!(cookies_ready(&doubao, &[("sessionid".into(), "s123".into())]));
+
+        let gemini = site(Channel::Gemini).unwrap();
+        assert!(!cookies_ready(&gemini, &[("__Secure-1PSID".into(), "a".into())]));
+        assert!(cookies_ready(
+            &gemini,
+            &[
+                ("__Secure-1PSID".into(), "a".into()),
+                ("__Secure-1PSIDTS".into(), "b".into()),
+            ]
+        ));
+
+        let gpt = site(Channel::Gpt).unwrap();
+        assert!(!cookies_ready(&gpt, &[("other".into(), "x".into())]));
+        assert!(cookies_ready(
+            &gpt,
+            &[("__Secure-next-auth.session-token.0".into(), "part0".into())]
+        ));
+    }
+
+    #[test]
+    fn storage_ready_and_build_session() {
+        let kimi = site(Channel::Kimi).unwrap();
+        let mut st = BTreeMap::new();
+        assert!(!storage_ready(&kimi, &st));
+        st.insert("access_token".into(), "a".into());
+        assert!(!storage_ready(&kimi, &st));
+        st.insert("refresh_token".into(), "r".into());
+        assert!(storage_ready(&kimi, &st));
+
+        let sess = build_session(&[("uid".into(), "42".into())], st);
+        assert_eq!(sess.cookie, "uid=42");
+        assert_eq!(sess.storage.get("access_token").map(String::as_str), Some("a"));
+        assert!(sess.saved_at > 0);
     }
 }

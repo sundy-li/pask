@@ -7,24 +7,35 @@
 //!   timing/status pills, comfortable Markdown reading typography, and clickable follow-up chips
 //! - Anchored bottom composer with aligned primary Ask/Stop CTA and clear keyboard hints
 
+pub mod android_cookies;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod backend;
+#[cfg(target_arch = "wasm32")]
+#[path = "backend_web.rs"]
+pub mod backend;
+pub mod mobile;
 pub mod palette;
 pub mod state;
 
 use std::collections::HashMap;
-use std::time::{Duration, Instant};
+use std::rc::Rc;
+use std::time::Duration;
+use nsh_core::time::Instant;
 
 use nsh_base::input;
 use nsh_base::text_view::{MarkdownOptions, TextViewLinks, text_view};
 use nsh_core::element::desktop::window as app_window;
+use nsh_core::platform::Os;
 use nsh_core::prelude::*;
 use pask_cli::{Channel, LoginState, config};
 
 use backend::{BackendCmd, BackendEvent, BackendHandle, spawn_backend};
 use palette::Palette;
+use mobile::{MobileAppProps, render_mobile_app};
 use state::{
-    ChannelColumn, ColumnStatus, ThemeMode, TurnEntry, cycle_focus, login_state_label,
-    merge_related, question_markdown, split_follow_up_prompts, toggle_channel,
+    ChannelColumn, ColumnStatus, LayoutMode, MobileTab, ThemeMode, TurnEntry, cycle_focus,
+    login_state_label, merge_related, question_markdown, resolve_layout_mode,
+    split_follow_up_prompts, toggle_channel,
 };
 
 #[native_module("pask/native")]
@@ -57,7 +68,33 @@ fn default_channels() -> Vec<Channel> {
     {
         return cfg.channels;
     }
-    vec![Channel::Qq, Channel::Metaso, Channel::Glm, Channel::Doubao]
+    if cfg!(target_os = "android") || os() == Os::Android {
+        vec![Channel::Qq, Channel::Metaso, Channel::Glm, Channel::Kimi]
+    } else {
+        vec![Channel::Qq, Channel::Metaso, Channel::Glm, Channel::Doubao]
+    }
+}
+
+fn default_window_size() -> Size<Points> {
+    if let Ok(raw) = std::env::var("PASK_GUI_SIZE") {
+        let mut parts = raw.trim().split(['x', 'X', ',']);
+        if let (Some(w), Some(h)) = (
+            parts.next().and_then(|s| s.trim().parse::<f32>().ok()),
+            parts.next().and_then(|s| s.trim().parse::<f32>().ok()),
+        ) && w >= 320.0
+            && h >= 480.0
+        {
+            return size(px(w), px(h));
+        }
+    }
+    if std::env::var("PASK_GUI_LAYOUT")
+        .ok()
+        .map(|s| s.trim().eq_ignore_ascii_case("mobile"))
+        .unwrap_or(false)
+    {
+        return size(px(412.0), px(915.0));
+    }
+    size(px(1280.0), px(800.0))
 }
 
 fn initial_theme_mode() -> ThemeMode {
@@ -79,6 +116,12 @@ fn pal() -> Palette {
 
 #[component]
 pub fn App() -> impl IntoElement {
+    if cfg!(target_os = "android") || os() == Os::Android {
+        if let Some(dir) = data_dir() {
+            config::set_data_dir(dir);
+        }
+    }
+
     let (backend, mut ev_rx) = spawn_backend();
     let backend_stored = stored(backend.clone());
 
@@ -100,6 +143,10 @@ pub fn App() -> impl IntoElement {
     let theme_mode: Signal<ThemeMode> = signal(initial_theme);
     let show_login_panel: Signal<bool> = signal(false);
     let show_history_panel: Signal<bool> = signal(false);
+    let show_channel_picker: Signal<bool> = signal(false);
+    let webview_login_channel: Signal<Option<Channel>> = signal(None);
+    let mobile_tab: Signal<MobileTab> = signal(MobileTab::Channel(initial_focus));
+    let layout_env_override: Option<String> = std::env::var("PASK_GUI_LAYOUT").ok();
 
     let input_text: Signal<String> = signal(String::new());
     let history: Signal<Vec<String>> = signal(Vec::new());
@@ -378,12 +425,34 @@ pub fn App() -> impl IntoElement {
         focused_channel.set(next);
     });
     on_key("escape", move |_| {
-        if answering.get() {
+        if webview_login_channel.get().is_some() {
+            webview_login_channel.set(None);
+        } else if answering.get() {
             backend_stored.with(|b| b.send(BackendCmd::Stop));
         } else {
+            show_channel_picker.set(false);
             show_login_panel.set(false);
             show_history_panel.set(false);
         }
+    });
+    on_back_press(move || {
+        if webview_login_channel.get().is_some() {
+            webview_login_channel.set(None);
+            return true;
+        }
+        if show_channel_picker.get() {
+            show_channel_picker.set(false);
+            return true;
+        }
+        if show_history_panel.get() {
+            show_history_panel.set(false);
+            return true;
+        }
+        if show_login_panel.get() {
+            show_login_panel.set(false);
+            return true;
+        }
+        false
     });
     on_key("up", move |_| {
         let hist = history.get();
@@ -419,7 +488,10 @@ pub fn App() -> impl IntoElement {
         }
     });
 
-    let content = move || {
+    let submit_rc: Rc<dyn Fn(String)> = Rc::new(submit_question.clone());
+    let reset_rc: Rc<dyn Fn()> = Rc::new(do_reset.clone());
+
+    let desktop_content = move || {
         let submit_for_input = submit_question.clone();
         let submit_for_btn = submit_question.clone();
         let do_reset_btn = do_reset.clone();
@@ -988,10 +1060,55 @@ pub fn App() -> impl IntoElement {
             )
     };
 
+    let mobile_props = MobileAppProps {
+        selected_channels,
+        focused_channel,
+        active_tab: mobile_tab,
+        theme_mode,
+        show_channel_picker,
+        webview_login_channel,
+        show_login_panel,
+        show_history_panel,
+        input_text,
+        history,
+        answering,
+        notice,
+        copied_channel,
+        logging_in_channel,
+        columns,
+        backend_stored,
+        submit_question: submit_rc,
+        do_reset: reset_rc,
+    };
+
+    let is_mobile = move || {
+        let is_mobile_os = cfg!(target_os = "android") || os() == Os::Android;
+        let width_pt = window().width.0;
+        resolve_layout_mode(layout_env_override.as_deref(), is_mobile_os, width_pt)
+            == LayoutMode::Mobile
+    };
+
+    let content = move || {
+        let mobile_props = mobile_props.clone();
+        let desktop_content = desktop_content.clone();
+        let is_mobile_for_m = is_mobile.clone();
+        let is_mobile_for_d = is_mobile.clone();
+        view()
+            .w_full()
+            .h_full()
+            .flex_col()
+            .child(when(is_mobile_for_m, move || {
+                render_mobile_app(mobile_props.clone())
+            }))
+            .child(when(move || !is_mobile_for_d(), move || {
+                desktop_content()
+            }))
+    };
+
     app_window()
         .id("main")
         .title("pask")
-        .default_size(size(px(1280.0), px(800.0)))
+        .default_size(default_window_size())
         .content(content)
 }
 

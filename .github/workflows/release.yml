@@ -1,0 +1,288 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish to (created if missing). Leave empty on a tag push."
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  cli:
+    name: pask CLI (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x64
+            os: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+          - name: macos-arm64
+            os: macos-14
+            target: aarch64-apple-darwin
+          - name: macos-x64
+            os: macos-14
+            target: x86_64-apple-darwin
+          - name: windows-x64
+            os: windows-latest
+            target: x86_64-pc-windows-msvc
+    defaults:
+      run:
+        working-directory: pask
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pask
+      - name: Build
+        run: cargo build --release -p pask-cli --target ${{ matrix.target }}
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          mkdir -p dist/pask-${{ matrix.name }}
+          cp target/${{ matrix.target }}/release/pask README.md LICENSE-MIT LICENSE-APACHE dist/pask-${{ matrix.name }}/
+          tar -C dist -czf dist/pask-cli-${{ matrix.name }}.tar.gz pask-${{ matrix.name }}
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/pask-${{ matrix.name }} | Out-Null
+          Copy-Item target/${{ matrix.target }}/release/pask.exe, README.md, LICENSE-MIT, LICENSE-APACHE dist/pask-${{ matrix.name }}/
+          Compress-Archive -Path dist/pask-${{ matrix.name }} -DestinationPath dist/pask-cli-${{ matrix.name }}.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pask-cli-${{ matrix.name }}
+          path: |
+            pask/dist/pask-cli-${{ matrix.name }}.tar.gz
+            pask/dist/pask-cli-${{ matrix.name }}.zip
+          if-no-files-found: error
+
+  gui-linux:
+    name: pask-gui Linux
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pask
+      - name: Install GTK 4 development files
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.0"
+      - name: Package
+        working-directory: pask/gui
+        run: |
+          nsh package --target linux
+          ls -la .nsh/out
+          cp .nsh/out/*.tar.gz ../pask-gui-linux-x64.tar.gz
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pask-gui-linux-x64
+          path: pask/pask-gui-linux-x64.tar.gz
+          if-no-files-found: error
+
+  gui-macos:
+    name: pask-gui macOS
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pask
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.0"
+      - name: Package universal app
+        working-directory: pask/gui
+        run: |
+          nsh package --target macos --arch universal --sign -
+          ls -la .nsh/out
+          ditto -c -k --keepParent .nsh/out/pask.app ../pask-gui-macos-universal.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pask-gui-macos-universal
+          path: pask/pask-gui-macos-universal.zip
+          if-no-files-found: error
+
+  gui-windows:
+    name: pask-gui Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pask
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.0"
+      - name: Package
+        working-directory: pask/gui
+        shell: pwsh
+        run: |
+          nsh package --target windows
+          Get-ChildItem .nsh/out
+          Copy-Item .nsh/out/pask.zip ../pask-gui-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pask-gui-windows-x64
+          path: pask/pask-gui-windows-x64.zip
+          if-no-files-found: error
+
+  android:
+    name: pask-gui Android APK
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pask
+      - name: Install GTK 4 development files (nsh builds the host crate first)
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install Android SDK packages
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SM="$(command -v sdkmanager || ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)"
+          "$SM" "platforms;android-36" "build-tools;35.0.1"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.0"
+          components: android
+      - name: Decode release keystore (optional)
+        id: keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+            echo "present=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No ANDROID_KEYSTORE_BASE64 secret; signing the APK with the debug key."
+            echo "present=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Package release-signed APK
+        if: steps.keystore.outputs.present == 'true'
+        working-directory: pask/gui
+        env:
+          NSH_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: nsh package --target android --abi arm64-v8a --keystore "$RUNNER_TEMP/release.keystore" --key-alias "$KEY_ALIAS"
+      - name: Package debug-signed APK
+        if: steps.keystore.outputs.present != 'true'
+        working-directory: pask/gui
+        run: nsh package --target android --abi arm64-v8a
+      - name: Collect APK
+        working-directory: pask/gui
+        run: |
+          ls -la .nsh/out
+          cp .nsh/out/Pask.apk ../pask-gui-android-arm64.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pask-gui-android-arm64
+          path: pask/pask-gui-android-arm64.apk
+          if-no-files-found: error
+
+  web:
+    name: pask-gui Web
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pask
+      - name: Install GTK 4 development files and LLVM for the WebAssembly runtime
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.0"
+          components: web
+      - name: Package static site
+        working-directory: pask/gui
+        run: |
+          nsh package --target web
+          mkdir -p ../../dist/pask-gui-web/site
+          cp -R .nsh/out/Pask/. ../../dist/pask-gui-web/site/
+      - name: Build pask-web server (Linux x64)
+        working-directory: pask
+        run: |
+          cargo build --release -p pask-gui --bin pask-web
+          cp target/release/pask-web ../dist/pask-gui-web/pask-web
+      - name: Archive
+        run: |
+          cat > dist/pask-gui-web/README.txt <<'EOF'
+          Pask Web (Native Shell web build)
+
+          site/      static site produced by "nsh package --target web"
+          pask-web   Linux x86-64 server: serves site/ and runs the real pask channels
+                     for the browser through a same-origin /api (uses the logins saved
+                     by "pask login" in ~/.config/pask on the server machine).
+
+            ./pask-web --dir site --port 8787
+            open http://127.0.0.1:8787/
+
+          Serving site/ from a plain static host (without pask-web) shows the UI with
+          demo answers only: browsers cannot call the AI sites directly (CORS, and
+          Cookie/User-Agent headers cannot be set by a page).
+          EOF
+          tar -C dist -czf dist/pask-gui-web.tar.gz pask-gui-web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pask-gui-web
+          path: dist/pask-gui-web.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [cli, gui-linux, gui-macos, gui-windows, android, web]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: List artifacts
+        run: ls -laR artifacts
+      - name: Resolve tag
+        id: tag
+        run: |
+          if [ "${{ github.ref_type }}" = "tag" ]; then
+            echo "tag=${{ github.ref_name }}" >> "$GITHUB_OUTPUT"
+          elif [ -n "${{ inputs.tag }}" ]; then
+            echo "tag=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "workflow_dispatch needs a tag input" >&2
+            exit 1
+          fi
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.tag }}
+          files: artifacts/*
+          generate_release_notes: true
+          fail_on_unmatched_files: true

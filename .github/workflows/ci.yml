@@ -1,0 +1,136 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+defaults:
+  run:
+    working-directory: pask
+
+jobs:
+  rust:
+    name: Rust tests (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pask
+      - name: Install GTK 4 development files
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
+      - name: cargo test --workspace
+        run: cargo test --workspace
+      # The GUI and CLI already carry clippy warnings, so this reports them without failing.
+      - name: cargo clippy --workspace --all-targets
+        run: cargo clippy --workspace --all-targets
+
+  gui:
+    name: NSH GUI tests (Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pask
+      - name: Install GTK 4 development files
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.0"
+      - name: nsh check
+        working-directory: pask/gui
+        run: nsh check
+      - name: PASK_GUI_MOCK=1 nsh test
+        working-directory: pask/gui
+        run: PASK_GUI_MOCK=1 nsh test
+
+  web:
+    name: NSH Web build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pask
+      - name: Install GTK 4 development files
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.0"
+          components: web
+      - name: cargo check pask-gui for wasm32
+        run: cargo check -p pask-gui --lib --target wasm32-unknown-unknown
+      - name: nsh package --target web
+        working-directory: pask/gui
+        run: nsh package --target web
+      - name: Build pask-web server
+        run: cargo build --release -p pask-gui --bin pask-web
+      - name: Smoke test the web build served by pask-web
+        run: |
+          ./target/release/pask-web --dir gui/.nsh/out/Pask --port 8787 --mock &
+          for i in $(seq 1 30); do curl -fsS http://127.0.0.1:8787/api/health && break; sleep 1; done
+          curl -fsS http://127.0.0.1:8787/api/health | grep -q '"server":"pask-web"'
+          curl -fsS -o /dev/null -w '%{http_code} %{content_type}\n' http://127.0.0.1:8787/ | grep -q '200 text/html'
+          curl -fsS http://127.0.0.1:8787/api/login-status | grep -q '"channel":"qq"'
+          curl -fsS -X POST -H 'content-type: application/json' \
+            -d '{"question":"hello","channels":["qq","glm"]}' http://127.0.0.1:8787/api/ask | grep -q '"type":"done"'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pask-gui-web-linux-x64
+          path: |
+            pask/gui/.nsh/out/Pask/
+            pask/target/release/pask-web
+
+  android:
+    name: Android APK build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: pask
+      - name: Install GTK 4 development files (nsh builds the host crate first)
+        run: sudo apt-get update && sudo apt-get install -y libgtk-4-dev clang llvm
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      # The runner image ships the Android SDK and sdkmanager; android-actions/setup-android@v3
+      # fails here because it installs the retired "tools" package.
+      - name: Install Android SDK packages
+        run: |
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          SM="$(command -v sdkmanager || ls -d "$SDK"/cmdline-tools/*/bin/sdkmanager | sort -V | tail -1)"
+          "$SM" "platforms;android-36" "build-tools;35.0.1"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+      - uses: native-shell/setup-nsh@v1
+        with:
+          version: "0.11.0"
+          components: android
+      - name: nsh package --target android
+        working-directory: pask/gui
+        run: nsh package --target android --abi arm64-v8a
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pask-gui-android-arm64-debug
+          path: pask/gui/.nsh/out/*.apk

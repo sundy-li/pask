@@ -14,11 +14,11 @@ const ALL_CHANNELS = ["元宝", "秘塔", "智谱", "Kimi", "Kagi", "ChatGPT", "
 const PINNED_CHANNELS = ["元宝", "秘塔", "智谱"];
 
 // A channel pill in the top bar is the first occurrence of its label. Its text
-// is blue when selected (#1d4ed8 in light, #93c5fd in dark appearance) and muted
+// is blue when selected (#4338ca in light, #c7d2fe in dark appearance) and muted
 // otherwise.
 function pillSelected(app: App, label: string): boolean {
   const color = app.spanStyle(`text:${label} >> nth=0`).color.toLowerCase();
-  return color.startsWith("#1d4ed8") || color.startsWith("#93c5fd");
+  return color.startsWith("#4338ca") || color.startsWith("#c7d2fe");
 }
 
 async function pinChannels(app: App, wanted: string[]) {
@@ -114,4 +114,150 @@ test("streams side-by-side answers, supports follow-up and new chat in mock mode
     await app.waitUntil(() => hasText(app, `${label} · Ready`));
   }
   await app.waitUntil(() => hasText(app, "History (2)"));
+});
+
+
+test("mobile/android viewport renders one top bar with channel tabs and a Settings button", async () => {
+  const app = await open(".", { width: 412, height: 915 });
+  await app.waitFor("id:mobile-send-btn");
+
+  const texts = app.texts();
+  expect(texts).toContain("对比");
+  expect(texts).toContain("Pask");
+  expect(texts).toContain("+ 渠道");
+  expect(texts).toContain("一键群发 · 多 AI 对比");
+  // The old first banner row is gone.
+  expect(texts).not.toContain("pask");
+  expect(texts.some((t) => t.includes("个渠道"))).toBe(false);
+  expect(texts).not.toContain("新对话");
+  expect(texts.some((t) => t.startsWith("群发目标"))).toBe(false);
+
+  // Open the unified Settings sheet
+  await app.press("id:mobile-composer-channels");
+  await app.waitFor("id:mobile-settings-done");
+  const sheet = app.texts();
+  expect(sheet.some((t) => t.startsWith("渠道配置"))).toBe(true);
+  expect(sheet).toContain("主题");
+  expect(sheet).toContain("自动");
+  expect(sheet).toContain("浅色");
+  expect(sheet).toContain("深色");
+  expect(sheet).toContain("对话与账号");
+  expect(sheet).toContain("新对话");
+  expect(sheet).toContain("账号状态");
+  for (const label of ALL_CHANNELS) {
+    expect(sheet.some((t) => t === label || t === `✓ ${label}`)).toBe(true);
+  }
+
+  // Theme segmented buttons
+  await app.press("text:深色");
+  await app.waitUntil(() => {
+    const c = app.spanStyle("text:深色").color.toLowerCase();
+    return c.startsWith("#c7d2fe");
+  });
+  await app.press("text:浅色");
+  await app.waitUntil(() => {
+    const c = app.spanStyle("text:浅色").color.toLowerCase();
+    return c.startsWith("#4338ca");
+  });
+
+  // Close via 完成, reopen from the + 渠道 pill, and close via 完成 again
+  await app.press("id:mobile-settings-done");
+  await app.waitFor("id:mobile-settings-done", { state: "gone" });
+  await app.press("id:mobile-composer-channels");
+  await app.waitFor("id:mobile-settings-done");
+  await app.press("id:mobile-settings-done");
+  await app.waitFor("id:mobile-settings-done", { state: "gone" });
+});
+
+async function pinMobileChannels(app: App, wanted: string[]) {
+  await app.press("id:mobile-composer-channels");
+  await app.waitFor("id:mobile-settings-done");
+  for (const label of wanted) {
+    if (!app.texts().includes(`✓ ${label}`)) {
+      await app.press(`text:${label} >> nth=0`);
+      await app.waitUntil(() => app.texts().includes(`✓ ${label}`));
+    }
+  }
+  for (const label of ALL_CHANNELS) {
+    if (!wanted.includes(label) && app.texts().includes(`✓ ${label}`)) {
+      await app.press(`text:✓ ${label}`);
+      await app.waitUntil(() => !app.texts().includes(`✓ ${label}`));
+    }
+  }
+  await app.press("id:mobile-settings-done");
+  await app.waitFor("id:mobile-settings-done", { state: "gone" });
+}
+
+test("mobile/android viewport streams answers, switches channel tabs, and supports compare view", async () => {
+  const app = await open(".", { width: 412, height: 915 });
+  await app.waitFor("id:mobile-send-btn");
+
+  // Pin to 元宝, 秘塔, 智谱 via the Settings sheet
+  await pinMobileChannels(app, PINNED_CHANNELS);
+
+  // Ask a question in mock mode
+  await app.type("id:question-input", "Rust quickselect");
+  await app.press("id:mobile-send-btn");
+
+  // Wait for streaming to finish
+  await app.waitFor("id:mobile-send-btn", { timeout: 5000 });
+  await app.waitFor("元宝 · 回答", { timeout: 5000 });
+
+  // Switch to 秘塔 tab
+  await app.press("text:秘塔");
+  await app.waitFor("秘塔 · 搜索综合", { timeout: 5000 });
+
+  // Switch to 智谱 tab
+  await app.press("text:智谱");
+  await app.waitFor("智谱清言 · 解析", { timeout: 5000 });
+
+  // Switch to 对比 (Compare) overview tab — all 3 channels visible stacked
+  await app.press("id:mobile-tab-compare");
+  await app.waitFor("对比问题：Rust quickselect", { timeout: 5000 });
+  await app.waitFor("元宝 · 回答", { timeout: 5000 });
+  await app.waitFor("秘塔 · 搜索综合", { timeout: 5000 });
+  await app.waitFor("智谱清言 · 解析", { timeout: 5000 });
+
+  // History shows the question inside Settings; tapping it fills the input
+  await app.press("id:mobile-composer-channels");
+  await app.waitFor("id:mobile-settings-done");
+  await app.waitUntil(() => app.texts().some((t) => t.startsWith("历史记录")));
+  await app.press("id:mobile-history-item");
+  await app.waitFor("id:mobile-settings-done", { state: "gone" });
+
+  // New Chat from Settings resets back to empty state and closes the sheet
+  await app.press("id:mobile-composer-channels");
+  await app.waitFor("id:mobile-settings-done");
+  await app.press("text:新对话");
+  await app.waitFor("id:mobile-settings-done", { state: "gone" });
+  await app.waitFor("一键群发 · 多 AI 对比", { timeout: 5000 });
+});
+
+
+test("mobile/android Settings opens and closes the in-app WebView login view", async () => {
+  const app = await open(".", { width: 412, height: 915 });
+  await app.waitFor("id:mobile-send-btn");
+
+  // Open Settings and verify login/logout buttons are present
+  await app.press("id:mobile-composer-channels");
+  await app.waitFor("id:mobile-settings-done");
+  await app.waitFor("id:mobile-login-doubao");
+  await app.waitFor("id:mobile-logout-doubao");
+
+  // Tap 登录 on 豆包 -> opens full-screen in-app WebView login modal
+  await app.press("id:mobile-login-doubao");
+  await app.waitFor("id:mobile-webview-login-modal");
+  const modalTexts = app.texts();
+  expect(modalTexts).toContain("登录 豆包");
+  expect(modalTexts).toContain("检测登录");
+  expect(modalTexts).toContain("关闭");
+
+  // Tapping 检测登录 in headless mock environment shows waiting status without crashing
+  await app.press("id:mobile-login-check-btn");
+  await app.waitFor("尚未检测到登录态，请先在页面完成登录", { timeout: 3000 });
+
+  // Closing the login modal returns cleanly to the main mobile view
+  await app.press("id:mobile-login-close-btn");
+  await app.waitFor("id:mobile-webview-login-modal", { state: "gone" });
+  await app.waitFor("id:mobile-send-btn");
 });

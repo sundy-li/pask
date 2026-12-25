@@ -1,13 +1,24 @@
 {
-  "name": "pask",
+  "name": "Pask",
   "id": "dev.sundy.pask",
   "version": "0.1.0",
   "build": 1,
   "appearance": "system",
   "rust": ".",
   "root": "App",
+  "icon": {
+    "android": {
+      "foreground": "assets/pask-icon-foreground.png",
+      "background": "assets/pask-icon-background.png",
+      "monochrome": "assets/pask-icon-monochrome.png"
+    },
+    "ios": "assets/pask-logo.png",
+    "macos": "assets/pask-logo.png",
+    "linux": "assets/pask-logo.png",
+    "windows": "assets/pask-logo.png"
+  },
   "window": {
-    "title": "pask",
+    "title": "Pask",
     "defaultSize": { "width": 1280, "height": 800 },
     "minSize": { "width": 760, "height": 520 }
   }

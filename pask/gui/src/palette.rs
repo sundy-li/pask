@@ -35,25 +35,31 @@ pub struct Palette {
     pub danger_soft: Rgba,
     pub danger_border: Rgba,
     pub danger_dot: Rgba,
+    /// Right-aligned user message bubble (Yuanbao-style soft gray).
+    pub user_bubble: Rgba,
+    /// Fill of the circular send / stop button.
+    pub send_bg: Rgba,
+    /// Glyph on the send / stop button.
+    pub send_fg: Rgba,
 }
 
 impl Palette {
     pub const fn light() -> Self {
         Self {
-            canvas: rgb(0xf3f5f9),
+            canvas: rgb(0xf7f8fa),
             surface: rgb(0xffffff),
-            surface_subtle: rgb(0xf8fafc),
-            surface_recessed: rgb(0xf1f5f9),
-            border: rgb(0xe2e8f0),
-            border_subtle: rgb(0xedf2f7),
-            border_strong: rgb(0xcbd5e1),
-            text_primary: rgb(0x0f172a),
-            text_secondary: rgb(0x475569),
-            text_muted: rgb(0x64748b),
-            accent: rgb(0x2563eb),
-            accent_soft: rgb(0xeff6ff),
-            accent_border: rgb(0x93c5fd),
-            accent_text: rgb(0x1d4ed8),
+            surface_subtle: rgb(0xf3f4f6),
+            surface_recessed: rgb(0xeeeff2),
+            border: rgb(0xe8eaee),
+            border_subtle: rgb(0xf0f1f4),
+            border_strong: rgb(0xd9dce2),
+            text_primary: rgb(0x1a1a1a),
+            text_secondary: rgb(0x4b5563),
+            text_muted: rgb(0x8a8f99),
+            accent: rgb(0x4f46e5),
+            accent_soft: rgb(0xeef2ff),
+            accent_border: rgb(0xa5b4fc),
+            accent_text: rgb(0x4338ca),
             success: rgb(0x15803d),
             success_soft: rgb(0xecfdf5),
             success_dot: rgb(0x16a34a),
@@ -64,13 +70,16 @@ impl Palette {
             danger_soft: rgb(0xfef2f2),
             danger_border: rgb(0xfecaca),
             danger_dot: rgb(0xdc2626),
+            user_bubble: rgb(0xeff0f3),
+            send_bg: rgb(0x18181b),
+            send_fg: rgb(0xffffff),
         }
     }
 
     pub const fn dark() -> Self {
         Self {
-            canvas: rgb(0x0d1117),
-            surface: rgb(0x161b22),
+            canvas: rgb(0x0f1115),
+            surface: rgb(0x1a1d24),
             surface_subtle: rgb(0x1c232d),
             surface_recessed: rgb(0x212936),
             border: rgb(0x2b3442),
@@ -79,10 +88,10 @@ impl Palette {
             text_primary: rgb(0xf1f5f9),
             text_secondary: rgb(0xcbd5e1),
             text_muted: rgb(0x94a3b8),
-            accent: rgb(0x3b82f6),
-            accent_soft: rgb(0x172554),
-            accent_border: rgb(0x2563eb),
-            accent_text: rgb(0x93c5fd),
+            accent: rgb(0x6366f1),
+            accent_soft: rgb(0x1e1b4b),
+            accent_border: rgb(0x4f46e5),
+            accent_text: rgb(0xc7d2fe),
             success: rgb(0x4ade80),
             success_soft: rgb(0x052e16),
             success_dot: rgb(0x22c55e),
@@ -93,6 +102,9 @@ impl Palette {
             danger_soft: rgb(0x450a0a),
             danger_border: rgb(0x7f1d1d),
             danger_dot: rgb(0xef4444),
+            user_bubble: rgb(0x262a33),
+            send_bg: rgb(0xf3f4f6),
+            send_fg: rgb(0x18181b),
         }
     }
 

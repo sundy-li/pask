@@ -148,6 +148,60 @@ pub fn cycle_focus(visible: &[Channel], current: Channel, forward: bool) -> Chan
     visible[next_idx]
 }
 
+
+/// Responsive layout mode for pask-gui.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LayoutMode {
+    Desktop,
+    Mobile,
+}
+
+/// Active reading tab in mobile / Android layout (inspired by 群问 multi-AI mobile UX).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MobileTab {
+    /// Stacked overview comparing all selected channels' answers in one scroll.
+    Compare,
+    /// Full-width reading view focused on a single channel.
+    Channel(Channel),
+}
+
+/// Breakpoint below which pask-gui automatically switches to mobile layout.
+pub const MOBILE_BREAKPOINT_PT: f32 = 720.0;
+
+/// Resolves whether to show the Desktop or Mobile layout.
+///
+/// Precedence:
+/// 1. Explicit `PASK_GUI_LAYOUT` override (`"mobile"` or `"desktop"`)
+/// 2. Mobile OS (`Os::Android` / `Os::Ios`)
+/// 3. Narrow viewport width (< `MOBILE_BREAKPOINT_PT`)
+pub fn resolve_layout_mode(
+    env_override: Option<&str>,
+    is_mobile_os: bool,
+    window_width_pt: f32,
+) -> LayoutMode {
+    if let Some(raw) = env_override {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "mobile" | "android" | "phone" => return LayoutMode::Mobile,
+            "desktop" => return LayoutMode::Desktop,
+            _ => {}
+        }
+    }
+    if is_mobile_os || (window_width_pt > 0.0 && window_width_pt < MOBILE_BREAKPOINT_PT) {
+        LayoutMode::Mobile
+    } else {
+        LayoutMode::Desktop
+    }
+}
+
+/// Compact Chinese theme label for mobile top bar.
+pub fn mobile_theme_label(mode: ThemeMode) -> &'static str {
+    match mode {
+        ThemeMode::System => "自动",
+        ThemeMode::Light => "浅色",
+        ThemeMode::Dark => "深色",
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,5 +403,18 @@ mod follow_up_tests {
         assert_eq!(question_markdown("# 标题?"), "\\# 标题?");
         assert_eq!(question_markdown("1. 第一"), "1\\. 第一");
         assert_eq!(question_markdown("a\nb"), "a  \nb");
+    }
+
+    #[test]
+    fn resolve_layout_mode_respects_override_os_and_width() {
+        assert_eq!(resolve_layout_mode(Some("mobile"), false, 1280.0), LayoutMode::Mobile);
+        assert_eq!(resolve_layout_mode(Some("desktop"), true, 412.0), LayoutMode::Desktop);
+        assert_eq!(resolve_layout_mode(None, true, 1280.0), LayoutMode::Mobile);
+        assert_eq!(resolve_layout_mode(None, false, 412.0), LayoutMode::Mobile);
+        assert_eq!(resolve_layout_mode(None, false, 719.0), LayoutMode::Mobile);
+        assert_eq!(resolve_layout_mode(None, false, 720.0), LayoutMode::Desktop);
+        assert_eq!(resolve_layout_mode(None, false, 1280.0), LayoutMode::Desktop);
+        // Zero width (before initial layout measurement) should not falsely flip desktop to mobile
+        assert_eq!(resolve_layout_mode(None, false, 0.0), LayoutMode::Desktop);
     }
 }
