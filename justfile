@@ -64,9 +64,9 @@ android:
 web-build:
     cd gui && nsh package --target web
 
-# Serve the web build with pask-web, e.g. `just web --dir gui/.nsh/out/Pask --port 8787`
-web *args:
-    cargo run -p pask-gui --bin pask-web -- {{ args }}
+# Build the web site and serve it with pask-web, e.g. `just web --port 8787`
+web *args: web-build
+    cargo run -p pask-gui --bin pask-web -- --dir gui/.nsh/out/Pask {{ args }}
 
 # Remove build output (target/, gui/.nsh/, dist/)
 clean:
