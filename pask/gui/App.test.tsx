@@ -14,11 +14,11 @@ const ALL_CHANNELS = ["元宝", "秘塔", "智谱", "Kimi", "Kagi", "ChatGPT", "
 const PINNED_CHANNELS = ["元宝", "秘塔", "智谱"];
 
 // A channel pill in the top bar is the first occurrence of its label. Its text
-// is blue when selected (#1d4ed8 in light, #93c5fd in dark appearance) and muted
+// is blue when selected (#4338ca in light, #c7d2fe in dark appearance) and muted
 // otherwise.
 function pillSelected(app: App, label: string): boolean {
   const color = app.spanStyle(`text:${label} >> nth=0`).color.toLowerCase();
-  return color.startsWith("#1d4ed8") || color.startsWith("#93c5fd");
+  return color.startsWith("#4338ca") || color.startsWith("#c7d2fe");
 }
 
 async function pinChannels(app: App, wanted: string[]) {
@@ -119,11 +119,12 @@ test("streams side-by-side answers, supports follow-up and new chat in mock mode
 
 test("mobile/android viewport renders one top bar with channel tabs and a Settings button", async () => {
   const app = await open(".", { width: 412, height: 915 });
-  await app.waitFor("text:发送");
+  await app.waitFor("id:mobile-send-btn");
 
   const texts = app.texts();
   expect(texts).toContain("对比");
-  expect(texts).toContain("设置");
+  expect(texts).toContain("Pask");
+  expect(texts).toContain("+ 渠道");
   expect(texts).toContain("一键群发 · 多 AI 对比");
   // The old first banner row is gone.
   expect(texts).not.toContain("pask");
@@ -132,7 +133,7 @@ test("mobile/android viewport renders one top bar with channel tabs and a Settin
   expect(texts.some((t) => t.startsWith("群发目标"))).toBe(false);
 
   // Open the unified Settings sheet
-  await app.press("id:mobile-settings-btn");
+  await app.press("id:mobile-composer-channels");
   await app.waitFor("id:mobile-settings-done");
   const sheet = app.texts();
   expect(sheet.some((t) => t.startsWith("渠道配置"))).toBe(true);
@@ -151,25 +152,25 @@ test("mobile/android viewport renders one top bar with channel tabs and a Settin
   await app.press("text:深色");
   await app.waitUntil(() => {
     const c = app.spanStyle("text:深色").color.toLowerCase();
-    return c.startsWith("#93c5fd");
+    return c.startsWith("#c7d2fe");
   });
   await app.press("text:浅色");
   await app.waitUntil(() => {
     const c = app.spanStyle("text:浅色").color.toLowerCase();
-    return c.startsWith("#1d4ed8");
+    return c.startsWith("#4338ca");
   });
 
-  // Close via 完成, reopen, and close by tapping Settings again
+  // Close via 完成, reopen from the + 渠道 pill, and close via 完成 again
   await app.press("id:mobile-settings-done");
   await app.waitFor("id:mobile-settings-done", { state: "gone" });
-  await app.press("id:mobile-settings-btn");
+  await app.press("id:mobile-composer-channels");
   await app.waitFor("id:mobile-settings-done");
-  await app.press("id:mobile-settings-btn");
+  await app.press("id:mobile-settings-done");
   await app.waitFor("id:mobile-settings-done", { state: "gone" });
 });
 
 async function pinMobileChannels(app: App, wanted: string[]) {
-  await app.press("id:mobile-settings-btn");
+  await app.press("id:mobile-composer-channels");
   await app.waitFor("id:mobile-settings-done");
   for (const label of wanted) {
     if (!app.texts().includes(`✓ ${label}`)) {
@@ -189,7 +190,7 @@ async function pinMobileChannels(app: App, wanted: string[]) {
 
 test("mobile/android viewport streams answers, switches channel tabs, and supports compare view", async () => {
   const app = await open(".", { width: 412, height: 915 });
-  await app.waitFor("text:发送");
+  await app.waitFor("id:mobile-send-btn");
 
   // Pin to 元宝, 秘塔, 智谱 via the Settings sheet
   await pinMobileChannels(app, PINNED_CHANNELS);
@@ -199,7 +200,7 @@ test("mobile/android viewport streams answers, switches channel tabs, and suppor
   await app.press("id:mobile-send-btn");
 
   // Wait for streaming to finish
-  await app.waitFor("text:发送", { timeout: 5000 });
+  await app.waitFor("id:mobile-send-btn", { timeout: 5000 });
   await app.waitFor("元宝 · 回答", { timeout: 5000 });
 
   // Switch to 秘塔 tab
@@ -218,14 +219,14 @@ test("mobile/android viewport streams answers, switches channel tabs, and suppor
   await app.waitFor("智谱清言 · 解析", { timeout: 5000 });
 
   // History shows the question inside Settings; tapping it fills the input
-  await app.press("id:mobile-settings-btn");
+  await app.press("id:mobile-composer-channels");
   await app.waitFor("id:mobile-settings-done");
   await app.waitUntil(() => app.texts().some((t) => t.startsWith("历史记录")));
   await app.press("id:mobile-history-item");
   await app.waitFor("id:mobile-settings-done", { state: "gone" });
 
   // New Chat from Settings resets back to empty state and closes the sheet
-  await app.press("id:mobile-settings-btn");
+  await app.press("id:mobile-composer-channels");
   await app.waitFor("id:mobile-settings-done");
   await app.press("text:新对话");
   await app.waitFor("id:mobile-settings-done", { state: "gone" });
@@ -235,10 +236,10 @@ test("mobile/android viewport streams answers, switches channel tabs, and suppor
 
 test("mobile/android Settings opens and closes the in-app WebView login view", async () => {
   const app = await open(".", { width: 412, height: 915 });
-  await app.waitFor("text:发送");
+  await app.waitFor("id:mobile-send-btn");
 
   // Open Settings and verify login/logout buttons are present
-  await app.press("id:mobile-settings-btn");
+  await app.press("id:mobile-composer-channels");
   await app.waitFor("id:mobile-settings-done");
   await app.waitFor("id:mobile-login-doubao");
   await app.waitFor("id:mobile-logout-doubao");
@@ -258,5 +259,5 @@ test("mobile/android Settings opens and closes the in-app WebView login view", a
   // Closing the login modal returns cleanly to the main mobile view
   await app.press("id:mobile-login-close-btn");
   await app.waitFor("id:mobile-webview-login-modal", { state: "gone" });
-  await app.waitFor("text:发送");
+  await app.waitFor("id:mobile-send-btn");
 });
