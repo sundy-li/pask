@@ -38,6 +38,23 @@ bytes = "1"
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 tokio = { version = "1.55.0", default-features = false, features = ["sync"] }
+# Streaming POST /api/ask/stream: fetch + ReadableStream reader + AbortController.
+# NSH loads the wasm-bindgen glue for these; only the bindings used are enabled.
+wasm-bindgen = "=0.2.130"
+wasm-bindgen-futures = "=0.4.80"
+js-sys = "=0.3.107"
+web-sys = { version = "=0.3.107", features = [
+    "AbortController",
+    "AbortSignal",
+    "Headers",
+    "ReadableStream",
+    "ReadableStreamDefaultReader",
+    "RequestInit",
+    "Response",
+    "TextDecodeOptions",
+    "TextDecoder",
+    "Window",
+] }
 
 [[bin]]
 name = "pask-web"

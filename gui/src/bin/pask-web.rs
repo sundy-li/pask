@@ -8,7 +8,11 @@
 //!
 //! GET  /api/health        {"server":"pask-web","mock":false}
 //! GET  /api/login-status  [{"channel":"qq","state":"none"}, ...]
-//! POST /api/ask           {"question":"...","channels":["qq","metaso"]} -> NDJSON events
+//! POST /api/ask           {"question":"...","channels":["qq","metaso"]} -> NDJSON events,
+//!                         sent once the whole turn has finished
+//! POST /api/ask/stream    same request -> text/event-stream (SSE); each event is one
+//!                         `data:` line with the same JSON object as the NDJSON lines,
+//!                         written as soon as the channel produces it
 //! POST /api/stop          stops the running turn
 //! POST /api/reset         starts a new conversation on every channel
 //! POST /api/login         {"channel":"kimi"} opens the login browser on this machine
@@ -32,6 +36,7 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
+use pask_gui::sse;
 use pask_cli::{
     Answer, Channel, Clients, LoginState, channel_login_status, config, connect_channel, login,
 };
@@ -223,6 +228,10 @@ async fn handle_api(
             let body = read_json(req).await;
             ask(app, body).await
         }
+        (Method::POST, "ask/stream") => {
+            let body = read_json(req).await;
+            ask_stream(app, body)
+        }
         (Method::POST, "stop") => {
             app.cancel.store(true, Ordering::SeqCst);
             json_response(StatusCode::OK, json!({ "ok": true }))
@@ -304,29 +313,17 @@ fn load_config_and_kagi() -> (config::Config, Option<PathBuf>, Option<String>) {
 }
 
 async fn ask(app: Arc<App>, body: Value) -> Response<Body> {
-    let question = body["question"].as_str().unwrap_or("").trim().to_string();
-    let channels: Vec<Channel> = body["channels"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|c| c.as_str())
-        .filter_map(|id| Channel::ALL.iter().copied().find(|c| c.id() == id))
-        .collect();
-    if question.is_empty() || channels.is_empty() {
+    let Some((question, channels)) = ask_args(&body) else {
         return json_response(
             StatusCode::BAD_REQUEST,
             json!({ "error": "question and channels are required" }),
         );
-    }
+    };
     let (tx, rx) = mpsc::unbounded_channel::<String>();
     // The channel futures are not Send, so the turn runs on this connection's task
     // rather than a spawned one; the events are collected and sent once the turn ends
     // (the browser's fetch hands the page the whole body anyway).
-    if app.mock {
-        mock_turn(&question, &channels, &app, &tx).await;
-    } else {
-        real_turn(&question, &channels, &app, &tx).await;
-    }
+    run_turn(&question, &channels, &app, &tx, Wire::Ndjson).await;
     drop(tx);
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv()
@@ -341,6 +338,103 @@ async fn ask(app: Arc<App>, body: Value) -> Response<Body> {
         .unwrap()
 }
 
+/// Wire format of a turn's events.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wire {
+    /// One JSON object per line (`/api/ask`).
+    Ndjson,
+    /// One SSE frame per event (`/api/ask/stream`).
+    Sse,
+}
+
+/// Starts a turn and streams its events as SSE while it runs.
+///
+/// The turn runs in its own task on this thread's `LocalSet` (the channel
+/// futures are not `Send`) and writes events into a channel that backs the
+/// response body, so the browser sees each delta as it arrives. When the
+/// browser goes away (Stop, Reset, a closed tab), hyper drops the body, the
+/// receiving end closes, and the turn notices within 50 ms, drops the
+/// in-flight channel tasks and disconnects those channels, so nothing keeps
+/// running in the background.
+fn ask_stream(app: Arc<App>, body: Value) -> Response<Body> {
+    let Some((question, channels)) = ask_args(&body) else {
+        return json_response(
+            StatusCode::BAD_REQUEST,
+            json!({ "error": "question and channels are required" }),
+        );
+    };
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    tokio::task::spawn_local(async move {
+        run_turn(&question, &channels, &app, &tx, Wire::Sse).await;
+    });
+    let stream = futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|frame| (Ok::<_, Infallible>(Frame::data(Bytes::from(frame))), rx))
+    });
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "text/event-stream; charset=utf-8")
+        .header("Cache-Control", "no-cache")
+        .header("Connection", "keep-alive")
+        .header("X-Accel-Buffering", "no")
+        .body(BodyExt::boxed(StreamBody::new(stream)))
+        .unwrap()
+}
+
+fn ask_args(body: &Value) -> Option<(String, Vec<Channel>)> {
+    let question = body["question"].as_str().unwrap_or("").trim().to_string();
+    let channels: Vec<Channel> = body["channels"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|c| c.as_str())
+        .filter_map(|id| Channel::ALL.iter().copied().find(|c| c.id() == id))
+        .collect();
+    if question.is_empty() || channels.is_empty() {
+        None
+    } else {
+        Some((question, channels))
+    }
+}
+
+async fn run_turn(
+    question: &str,
+    channels: &[Channel],
+    app: &App,
+    tx: &mpsc::UnboundedSender<String>,
+    wire: Wire,
+) {
+    if app.mock {
+        mock_turn(question, channels, app, tx, wire).await;
+    } else {
+        real_turn(question, channels, app, tx, wire).await;
+    }
+}
+
+/// A sink for one turn's events that writes them in the requested wire format.
+#[derive(Clone)]
+struct EventSink {
+    tx: mpsc::UnboundedSender<String>,
+    wire: Wire,
+}
+
+impl EventSink {
+    fn send(&self, v: Value) {
+        let out = match self.wire {
+            Wire::Ndjson => line(v),
+            Wire::Sse => sse::frame(&v),
+        };
+        let _ = self.tx.send(out);
+    }
+
+    /// Whether the client is gone: the response body (which owns the receiver)
+    /// was dropped because the browser closed or aborted the request.
+    fn is_closed(&self) -> bool {
+        self.tx.is_closed()
+    }
+}
+
 fn line(v: Value) -> String {
     let mut s = v.to_string();
     s.push('\n');
@@ -352,6 +446,7 @@ async fn real_turn(
     channels: &[Channel],
     app: &App,
     tx: &mpsc::UnboundedSender<String>,
+    wire: Wire,
 ) {
     let mut conv = app.state.lock().await;
     app.cancel.store(false, Ordering::SeqCst);
@@ -375,15 +470,16 @@ async fn real_turn(
 
     let started = Instant::now();
     let first_seen = std::sync::Mutex::new(HashMap::<Channel, u64>::new());
+    let tx = &EventSink { tx: tx.clone(), wire };
     let tx_delta = tx.clone();
     let on_delta = |ch: Channel, d: &str| {
         let mut guard = first_seen.lock().unwrap();
         let first_ms = *guard
             .entry(ch)
             .or_insert_with(|| started.elapsed().as_millis() as u64);
-        let _ = tx_delta.send(line(
+        tx_delta.send(
             json!({ "type": "delta", "channel": ch.id(), "delta": d, "first_ms": first_ms }),
-        ));
+        );
     };
 
     let mut remaining: Vec<Channel> = channels.to_vec();
@@ -407,7 +503,7 @@ async fn real_turn(
                                 "first_ms": first_ms, "total_ms": total_ms,
                             }),
                         };
-                        let _ = tx.send(line(ev));
+                        tx.send(ev);
                     }
                     None => break,
                 },
@@ -424,12 +520,12 @@ async fn real_turn(
         let total_ms = started.elapsed().as_millis() as u64;
         for ch in remaining {
             conv.clients.disconnect(ch);
-            let _ = tx.send(line(
+            tx.send(
                 json!({ "type": "stopped", "channel": ch.id(), "total_ms": total_ms }),
-            ));
+            );
         }
     }
-    let _ = tx.send(line(json!({ "type": "turn_done" })));
+    tx.send(json!({ "type": "turn_done" }));
 }
 
 async fn mock_turn(
@@ -437,7 +533,9 @@ async fn mock_turn(
     channels: &[Channel],
     app: &App,
     tx: &mpsc::UnboundedSender<String>,
+    wire: Wire,
 ) {
+    let tx = &EventSink { tx: tx.clone(), wire };
     app.cancel.store(false, Ordering::SeqCst);
     let started = Instant::now();
     let chunks: Vec<(Channel, Vec<String>)> = channels
@@ -458,32 +556,32 @@ async fn mock_turn(
             let total_ms = started.elapsed().as_millis() as u64;
             for &ch in channels {
                 if !done.contains(&ch) {
-                    let _ = tx.send(line(
+                    tx.send(
                         json!({ "type": "stopped", "channel": ch.id(), "total_ms": total_ms }),
-                    ));
+                    );
                 }
             }
             return;
         }
         for (ch, parts) in &chunks {
             if let Some(piece) = parts.get(step) {
-                let _ = tx.send(line(json!({
+                tx.send(json!({
                     "type": "delta", "channel": ch.id(), "delta": piece,
                     "first_ms": started.elapsed().as_millis() as u64,
-                })));
+                }));
             }
             if step + 1 == parts.len() {
                 done.push(*ch);
                 let text: String = parts.concat();
-                let _ = tx.send(line(json!({
+                tx.send(json!({
                     "type": "done", "channel": ch.id(), "text": text, "related": [], "sources": null,
                     "first_ms": started.elapsed().as_millis() as u64,
                     "total_ms": started.elapsed().as_millis() as u64,
-                })));
+                }));
             }
         }
     }
-    let _ = tx.send(line(json!({ "type": "turn_done" })));
+    tx.send(json!({ "type": "turn_done" }));
 }
 
 fn mime(path: &Path) -> &'static str {
