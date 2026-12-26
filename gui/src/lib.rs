@@ -1,11 +1,11 @@
 //! Native desktop GUI for `pask`, built with Native Shell (NSH).
 //!
 //! Layout mirrors the `pask` TUI while following native desktop UI/UX principles:
-//! - Elevated top toolbar with brand anchor, channel selector pills (with login status dots),
-//!   and subordinate utility controls (Solo, New Chat, History, Logins, Theme)
+//! - Collapsible desktop sidebar for new chats and recent questions
+//! - Compact top toolbar with channel selection, logins, and appearance controls
 //! - Side-by-side channel cards over a subtle canvas backdrop, with structured headers,
 //!   timing/status pills, comfortable Markdown reading typography, and clickable follow-up chips
-//! - Anchored bottom composer with aligned primary Ask/Stop CTA and clear keyboard hints
+//! - Centered two-row composer with attachment tools and a circular send/stop control
 
 pub mod android_cookies;
 pub mod attach;
@@ -14,6 +14,7 @@ pub mod backend;
 #[cfg(target_arch = "wasm32")]
 #[path = "backend_web.rs"]
 pub mod backend;
+mod desktop_chat;
 pub mod mobile;
 pub mod palette;
 pub mod sse;
@@ -24,7 +25,6 @@ use std::rc::Rc;
 use std::time::Duration;
 use nsh_core::time::Instant;
 
-use nsh_base::input;
 use nsh_base::text_view::{MarkdownOptions, TextViewLinks, text_view};
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::platform::Os;
@@ -504,13 +504,16 @@ pub fn App() -> impl IntoElement {
     let submit_rc: Rc<dyn Fn(String)> = Rc::new(submit_question.clone());
     let reset_rc: Rc<dyn Fn()> = Rc::new(do_reset.clone());
 
+    let sidebar_open = signal(true);
+    let desktop_input = element_ref();
+    let desktop_submit = submit_rc.clone();
+    let desktop_reset = reset_rc.clone();
     let desktop_content = move || {
-        let submit_for_input = submit_question.clone();
-        let submit_for_btn = submit_question.clone();
-        let do_reset_btn = do_reset.clone();
-
-        view()
+        let sidebar_reset = desktop_reset.clone();
+        let workspace = view()
             .flex_1()
+            .min_w(px(0.0))
+            .min_h(px(0.0))
             .flex_col()
             .bg(move || pal().canvas)
             .text_color(move || pal().text_primary)
@@ -526,7 +529,7 @@ pub fn App() -> impl IntoElement {
                     .border_b_1()
                     .border_color(move || pal().border)
                     .bg(move || pal().surface)
-                    // Left: brand mark + divider + channel selector pills
+                    // Left: sidebar toggle and channel selector pills
                     .child(
                         view()
                             .flex_row()
@@ -534,34 +537,7 @@ pub fn App() -> impl IntoElement {
                             .flex_wrap()
                             .gap(px(6.0))
                             .flex_1()
-                            .child(
-                                view()
-                                    .flex_row()
-                                    .items_center()
-                                    .gap(px(7.0))
-                                    .pr(px(4.0))
-                                    .child(
-                                        view()
-                                            .w(px(9.0))
-                                            .h(px(9.0))
-                                            .rounded(px(3.0))
-                                            .bg(move || pal().accent),
-                                    )
-                                    .child(
-                                        text("pask")
-                                            .text_size(px(16.0))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(move || pal().text_primary),
-                                    ),
-                            )
-                            // Vertical hairline divider between brand and channels
-                            .child(
-                                view()
-                                    .w(px(1.0))
-                                    .h(px(18.0))
-                                    .mx(px(4.0))
-                                    .bg(move || pal().border),
-                            )
+                            .child(desktop_chat::sidebar_toggle(sidebar_open))
                             .children(Channel::ALL.iter().copied().map(move |ch| {
                                 let is_selected = move || selected_channels.get().contains(&ch);
                                 let login_st = move || {
@@ -631,30 +607,6 @@ pub fn App() -> impl IntoElement {
                             .flex_row()
                             .items_center()
                             .gap(px(6.0))
-                            .child(toolbar_btn(
-                                move || {
-                                    if solo_mode.get() {
-                                        "All Columns".to_string()
-                                    } else {
-                                        "Solo".to_string()
-                                    }
-                                },
-                                move || solo_mode.get(),
-                                move || solo_mode.update(|v| *v = !*v),
-                            ))
-                            .child(toolbar_btn(
-                                move || "New Chat".to_string(),
-                                move || false,
-                                do_reset_btn,
-                            ))
-                            .child(toolbar_btn(
-                                move || format!("History ({})", history.get().len()),
-                                move || show_history_panel.get(),
-                                move || {
-                                    show_login_panel.set(false);
-                                    show_history_panel.update(|v| *v = !*v);
-                                },
-                            ))
                             .child(toolbar_btn(
                                 move || "Logins".to_string(),
                                 move || show_login_panel.get(),
@@ -816,95 +768,45 @@ pub fn App() -> impl IntoElement {
                         )
                 },
             ))
-            // === OPTIONAL HISTORY DRAWER ===
-            .child(when(
-                move || show_history_panel.get(),
-                move || {
-                    view()
-                        .flex_col()
-                        .gap(px(10.0))
-                        .px(px(16.0))
-                        .py(px(12.0))
-                        .border_b_1()
-                        .border_color(move || pal().border)
-                        .bg(move || pal().surface_subtle)
-                        .child(
-                            view()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .child(
-                                    text("Recent Questions (click to reuse)")
-                                        .text_size(px(13.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(move || pal().text_primary),
-                                )
-                                .child(toolbar_btn(
-                                    move || "Close".to_string(),
-                                    move || false,
-                                    move || show_history_panel.set(false),
-                                )),
-                        )
-                        .child(when(
-                            move || history.get().is_empty(),
-                            move || {
-                                text("No questions asked yet in this session.")
-                                    .text_size(px(12.5))
-                                    .text_color(move || pal().text_muted)
-                            },
-                        ))
-                        .child(
-                            view().flex_row().flex_wrap().gap(px(8.0)).child(each(
-                                move || history.get(),
-                                |q| q.clone(),
-                                move |q_sig, _| {
-                                    view()
-                                        .px(px(11.0))
-                                        .py(px(6.0))
-                                        .rounded(px(8.0))
-                                        .border_1()
-                                        .border_color(move || pal().border)
-                                        .bg(move || pal().surface)
-                                        .hover(|s| s.opacity(0.85))
-                                        .cursor_pointer()
-                                        .on_press(move || {
-                                            input_text.set(q_sig.get());
-                                            show_history_panel.set(false);
-                                        })
-                                        .child(
-                                            text(move || q_sig.get())
-                                                .text_size(px(12.5))
-                                                .text_color(move || pal().text_primary),
-                                        )
+            // Keep answer columns readable when the sidebar takes up some width.
+            .child(
+                scroll()
+                    .horizontal()
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .test_id("desktop-columns")
+                    .child(
+                        view()
+                            .h_full()
+                            .w(move || {
+                                let sidebar = if sidebar_open.get() {
+                                    desktop_chat::SIDEBAR_WIDTH
+                                } else {
+                                    0.0
+                                };
+                                let count = visible_channels.get().len() as f32;
+                                let columns_width = count * (DESKTOP_COLUMN_MIN + 12.0) + 12.0;
+                                px((window().width.0 - sidebar).max(columns_width))
+                            })
+                            .flex_row()
+                            .gap(px(12.0))
+                            .p(px(12.0))
+                            .child(each(
+                                visible_channels,
+                                |ch| *ch,
+                                move |ch_sig, _| {
+                                    channel_column_view(
+                                        ch_sig.get(),
+                                        columns,
+                                        focused_channel,
+                                        solo_mode,
+                                        copied_channel,
+                                        input_text,
+                                        backend_stored,
+                                    )
                                 },
                             )),
-                        )
-                },
-            ))
-            // === SIDE-BY-SIDE CHANNEL COLUMNS ===
-            .child(
-                view()
-                    .flex_1()
-                    .flex_row()
-                    .gap(px(12.0))
-                    .p(px(12.0))
-                    .min_h(px(0.0))
-                    .child(each(
-                        visible_channels,
-                        |ch| *ch,
-                        move |ch_sig, _| {
-                            let ch = ch_sig.get();
-                            channel_column_view(
-                                ch,
-                                columns,
-                                focused_channel,
-                                solo_mode,
-                                copied_channel,
-                                input_text,
-                                backend_stored,
-                            )
-                        },
-                    )),
+                    ),
             )
             // === NOTICE BANNER (WHEN PRESENT) ===
             .child(when(
@@ -941,141 +843,29 @@ pub fn App() -> impl IntoElement {
                         )
                 },
             ))
-            // === BOTTOM COMPOSER DOCK ===
             .child(
-                view()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .px(px(16.0))
-                    .pt(px(10.0))
-                    .pb(px(10.0))
-                    .border_t_1()
-                    .border_color(move || pal().border)
-                    .bg(move || pal().surface)
-                    .child(attach::preview_strip(attachments))
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_end()
-                            .gap(px(10.0))
-                            .child(when(
-                                || attach::ENABLED,
-                                move || attach::image_button("image-button", attachments, notice, 44.0),
-                            ))
-                            .child(
-                                view()
-                                    .flex_1()
-                                    .rounded(px(10.0))
-                                    .border_1()
-                                    .border_color(move || {
-                                        if answering.get() {
-                                            pal().border
-                                        } else {
-                                            pal().border_strong
-                                        }
-                                    })
-                                    .bg(move || pal().surface_subtle)
-                                    .px(px(12.0))
-                                    .py(px(6.0))
-                                    .child(
-                                        input()
-                                            .test_id("question-input")
-                                            .flex_1()
-                                            .min_h(px(30.0))
-                                            .max_h(px(120.0))
-                                            .multiline(true)
-                                            .submit_behavior(SubmitBehavior::Submit)
-                                            .value(input_text)
-                                            .placeholder(
-                                                "Ask a question across selected channels… (Enter to send, /new, /help)",
-                                            )
-                                            .text_size(px(14.0))
-                                            .text_color(move || pal().text_primary)
-                                            .on_change(move |val: &str| {
-                                                input_text.set(val.to_string());
-                                            })
-                                            .on_submit(move |val: &str| {
-                                                submit_for_input(val.to_string());
-                                            }),
-                                    ),
-                            )
-                            .child(
-                                view()
-                                    .h(px(44.0))
-                                    .px(px(22.0))
-                                    .rounded(px(10.0))
-                                    .items_center()
-                                    .justify_center()
-                                    .bg(move || {
-                                        if answering.get() {
-                                            pal().danger
-                                        } else {
-                                            pal().accent
-                                        }
-                                    })
-                                    .hover(|s| s.opacity(0.9))
-                                    .cursor_pointer()
-                                    .on_press(move || {
-                                        if answering.get() {
-                                            backend_stored.with(|b| b.send(BackendCmd::Stop));
-                                        } else {
-                                            submit_for_btn(input_text.get());
-                                        }
-                                    })
-                                    .child(
-                                        text(move || {
-                                            if answering.get() { "Stop" } else { "Ask" }
-                                        })
-                                        .text_size(px(13.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(white()),
-                                    ),
-                            ),
-                    )
-                    // === FOOTER HINT BAR ===
-                    .child(
-                        view()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .px(px(2.0))
-                            .child(
-                                text(move || {
-                                    if answering.get() {
-                                        "Streaming responses… (Esc or Stop to cancel)".to_string()
-                                    } else {
-                                        "Enter send · Shift-Enter newline · Ctrl-O solo · Tab switch · ↑↓ history · /new · /help"
-                                            .to_string()
-                                    }
-                                })
-                                .text_size(px(11.5))
-                                .text_color(move || pal().text_muted),
-                            )
-                            .child(
-                                view()
-                                    .px(px(9.0))
-                                    .py(px(2.5))
-                                    .rounded(px(999.0))
-                                    .bg(move || pal().surface_recessed)
-                                    .child(
-                                        text(move || {
-                                            let vis = visible_channels.get();
-                                            if solo_mode.get() {
-                                                format!(
-                                                    "Solo: {}",
-                                                    vis.first().map(|c| c.label()).unwrap_or("-")
-                                                )
-                                            } else {
-                                                format!("{} channels active", vis.len())
-                                            }
-                                        })
-                                        .text_size(px(11.5))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(move || pal().text_secondary),
-                                    ),
-                            ),
-                    ),
-            )
+                desktop_chat::Composer {
+                    input_text,
+                    input_ref: desktop_input,
+                    attachments,
+                    notice,
+                    answering,
+                    solo: solo_mode,
+                    channels: visible_channels,
+                    submit: desktop_submit.clone(),
+                    stop: Rc::new(move || backend_stored.with(|b| b.send(BackendCmd::Stop))),
+                }
+                .render(),
+            );
+
+        view()
+            .flex_1()
+            .min_h(px(0.0))
+            .flex_row()
+            .child(when(move || sidebar_open.get(), move || {
+                desktop_chat::sidebar(history, input_text, desktop_input, sidebar_reset.clone())
+            }))
+            .child(workspace)
     };
 
     let mobile_props = MobileAppProps {
@@ -1172,6 +962,8 @@ fn toolbar_btn(
         )
 }
 
+const DESKTOP_COLUMN_MIN: f32 = 230.0;
+
 fn channel_column_view(
     ch: Channel,
     columns: Signal<HashMap<Channel, ChannelColumn>>,
@@ -1191,8 +983,9 @@ fn channel_column_view(
     };
 
     view()
+        .test_id("desktop-answer-column")
         .flex_1()
-        .min_w(px(230.0))
+        .min_w(px(DESKTOP_COLUMN_MIN))
         .min_h(px(0.0))
         .flex_col()
         .rounded(px(12.0))

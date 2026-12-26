@@ -6,14 +6,16 @@ Cross-platform native desktop GUI for `pask` built with [Native Shell (NSH)](htt
 
 - **Multi-channel selection**: toggle any combination of `元宝`, `秘塔`, `智谱`, `Kimi`, `Kagi`, `ChatGPT`, `Gemini`, and `豆包` from the top bar, with live login status dots.
 - **Side-by-side streaming layout**: matches the `pask` TUI — one column per selected channel, focus highlight, live `first Xs · total Ys` timing badges, tinted question bands, and streaming Markdown rendering (headings, bold/italic, syntax-highlighted code blocks, lists, tables, clickable links, selectable text).
+- **Desktop sidebar**: open or hide it from the top bar. **New Chat** clears the current conversation; recent questions from this session stay in the sidebar. Clicking one puts its text in the composer without sending it. This list does not restore saved conversations.
+- **Desktop composer**: type in the top row; the bottom row holds the image picker, the **Solo / All Columns** toggle, and the round send/stop button. Use Enter to send and Shift+Enter for a new line. When the window is too narrow for every answer column, scroll the answer area horizontally.
 - **Multi-turn & TUI interactions**:
   - Follow-up questions continue each channel's conversation.
-  - **Solo / All** (`Ctrl+O` or column `Solo` button) focuses a single channel full-width.
+  - **Solo / All** (`Ctrl+O`, the composer toggle, or a column's `Solo` button) focuses a single channel full-width.
   - **Tab / Shift+Tab** switches column focus; **↑ / ↓** browses question history.
   - **Copy** copies a column's latest Markdown answer; **New Chat** (`/new`) resets all conversations; **Stop** (`Esc`) cancels in-flight answers.
   - **Logins** drawer displays per-channel login state and triggers `pask login <channel>` / logout directly from the GUI.
   - **Theme** cycles System / Light / Dark appearance.
-- **Images**: the picture button next to the input (desktop and mobile) opens the system's photo picker; up to 4 images (scaled to 1600 px on the long side) wait as thumbnails above the input, each with × to remove it, and go with the next question. Only 豆包 takes them; other channels answer that question with “暂不支持图片”. The web build has no image button.
+- **Images**: the picture button in the composer (desktop and mobile) opens the system's photo picker; up to 4 images (scaled to 1600 px on the long side) wait as thumbnails above the input, each with × to remove it, and go with the next question. Only 豆包 takes them; other channels answer that question with “暂不支持图片”. The web build has no image button.
 
 ## Running locally
 
