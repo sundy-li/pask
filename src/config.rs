@@ -2,7 +2,7 @@
 //!
 //! The file is the first of: `--config <path>`, `$PASK_CONFIG`, and
 //! `$XDG_CONFIG_HOME/pask/config.toml` (`~/.config/pask/config.toml`). Only the default
-//! path may be missing. See the README section "Config file" for the keys.
+//! path may be missing. See `docs/cli-reference.md` section "Config file" for the keys.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};

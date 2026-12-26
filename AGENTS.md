@@ -1,12 +1,12 @@
 # pask
 
-Rust CLI that asks several web AI search engines in parallel, as a multi-turn chat. `README.md` is the single source of truth for usage and for each channel's captured protocol (endpoints, payloads, stream formats). Read it before touching a channel, and update it in the same change when a protocol changes.
+Rust CLI that asks several web AI search engines in parallel, as a multi-turn chat. `README.md` is the product overview and quick start. `docs/cli-reference.md` is the source of truth for CLI/TUI usage, login, config, and JSON output. `docs/channel-protocols.md` is the source of truth for each channel's captured protocol (endpoints, payloads, stream formats). Read those before touching a channel, and update them in the same change when a protocol or usage detail changes.
 
 ## Layout
 
 - `src/main.rs`: CLI flags, picking TUI or line mode (`use_tui`), the line-mode REPL, `Answer`, `Channel`, `Clients` (the connected channels; `ask_each` starts every channel on a question), `ask_all` (feeds their deltas and answers to `Output`).
-- `src/config.rs`: the TOML config file (default channels, cookies, TUI theme) and where secrets come from. Keys are documented in the README "Config file" section; change both together.
-- `src/output.rs`: the `--output` formats (`text`, `stream`, `json`, `stream-json`). The JSON event protocol is documented in the README; change both together.
+- `src/config.rs`: the TOML config file (default channels, cookies, TUI theme) and where secrets come from. Keys are documented in `docs/cli-reference.md` "Config file"; change both together.
+- `src/output.rs`: the `--output` formats (`text`, `stream`, `json`, `stream-json`). The JSON event protocol is documented in `docs/cli-reference.md`; change both together.
 - `src/tui.rs`: the TUI (default when stdout is a terminal), ratatui columns per channel plus an input box. Wraps text itself (`wrap`); ratatui's wrapper can overflow a column by one cell on mixed CJK/ASCII text, which breaks the border under diff redraws. `streamed_columns_match_on_a_real_terminal` replays the output through `vt100` to catch that.
 - `src/markdown.rs`: answer markdown as styled lines for the TUI (line by line, no parser crate); unknown or unclosed markup stays as written.
 - `src/syntax.rs`: syntax colors for code blocks (syntect's bundled syntaxes and themes, `regex-fancy`, no C deps); results cached because answers redraw every frame while streaming.
@@ -22,7 +22,7 @@ Rust CLI that asks several web AI search engines in parallel, as a multi-turn ch
 
 ## Channels
 
-Each channel is a struct with `ask(&mut self, &str, on_delta: &mut dyn FnMut(&str)) -> Result<Answer>` (answers within its own conversation, passing each new piece of text to `on_delta` as it streams in) and `reset(&mut self)` (starts a new one). The returned `Answer` is authoritative; deltas are for live display. Adding one means: a module with that shape, a `Channel` variant with its `id`/`label`, a field in `Clients` and its methods, connecting it in `main`, a README section with the captured protocol, and offline parser tests built from captured stream lines that also check the deltas.
+Each channel is a struct with `ask(&mut self, &str, on_delta: &mut dyn FnMut(&str)) -> Result<Answer>` (answers within its own conversation, passing each new piece of text to `on_delta` as it streams in) and `reset(&mut self)` (starts a new one). The returned `Answer` is authoritative; deltas are for live display. Adding one means: a module with that shape, a `Channel` variant with its `id`/`label`, a field in `Clients` and its methods, connecting it in `main`, a `docs/channel-protocols.md` section with the captured protocol, and offline parser tests built from captured stream lines that also check the deltas.
 
 Capture a site's API from a real browser:
 - Logged-out pages: Chrome driven by `playwright-core` from a scratch dir under `/tmp`, logging XHR/fetch/eventsource responses.
