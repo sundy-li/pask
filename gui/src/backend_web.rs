@@ -38,7 +38,7 @@ pub enum BackendCmd {
         channels: Vec<Channel>,
     },
     Stop,
-    Reset,
+    Restore(Value),
     Login(Channel),
     Logout(Channel),
     RefreshLogin,
@@ -62,10 +62,15 @@ pub enum BackendEvent {
         channel: Channel,
         total_ms: u64,
     },
+    ConversationState(Value),
     TurnDone,
     LoginStatus(Vec<(Channel, LoginState)>),
     LoginStarted(Channel),
     LoginFinished {
+        channel: Channel,
+        result: Result<(), String>,
+    },
+    LogoutFinished {
         channel: Channel,
         result: Result<(), String>,
     },
@@ -96,11 +101,13 @@ enum Mode {
 
 struct Shared {
     mode: Cell<Mode>,
-    /// Set by Stop/Reset while a turn runs; the running turn notices between steps.
+    supports_resume: Cell<bool>,
+    /// Set by Stop while a turn runs; the running turn notices between steps.
     cancel: Cell<bool>,
     /// Incremented per turn so a late response of a stopped turn is dropped.
     turn: Cell<u64>,
     mock_turns: RefCell<HashMap<Channel, usize>>,
+    resume: RefCell<Value>,
     /// Aborts the streaming request of the running turn, if any.
     abort: RefCell<Option<stream::Abort>>,
 }
@@ -111,9 +118,11 @@ pub fn spawn_backend() -> (BackendHandle, mpsc::UnboundedReceiver<BackendEvent>)
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
     let shared = Rc::new(Shared {
         mode: Cell::new(Mode::Unknown),
+        supports_resume: Cell::new(false),
         cancel: Cell::new(false),
         turn: Cell::new(0),
         mock_turns: RefCell::new(HashMap::new()),
+        resume: RefCell::new(json!({})),
         abort: RefCell::new(None),
     });
     spawn(worker_loop(cmd_rx, ev_tx, shared));
@@ -194,7 +203,12 @@ async fn detect_mode(shared: &Shared) -> Mode {
         return shared.mode.get();
     }
     let mode = match get_json("health").await {
-        Ok(v) if v["server"].as_str() == Some("pask-web") && !page_wants_mock() => Mode::Server,
+        Ok(v) if v["server"].as_str() == Some("pask-web") && !page_wants_mock() => {
+            shared
+                .supports_resume
+                .set(v["conversation_state"].as_bool() == Some(true));
+            Mode::Server
+        }
         _ => Mode::Mock,
     };
     shared.mode.set(mode);
@@ -240,21 +254,13 @@ async fn worker_loop(
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             BackendCmd::RefreshLogin => refresh_login(&shared, &ev_tx).await,
-            BackendCmd::Reset => {
-                shared.cancel.set(true);
-                stream::abort_current(&shared);
-                shared.turn.set(shared.turn.get() + 1);
-                shared.mock_turns.borrow_mut().clear();
-                if shared.mode.get() == Mode::Server {
-                    let _ = post_json("reset", &json!({})).await;
-                }
+            BackendCmd::Restore(state) => {
+                *shared.mock_turns.borrow_mut() = crate::conversations::mock_turns(&state);
+                *shared.resume.borrow_mut() = state;
             }
             BackendCmd::Stop => {
                 shared.cancel.set(true);
                 stream::abort_current(&shared);
-                if shared.mode.get() == Mode::Server {
-                    let _ = post_json("stop", &json!({})).await;
-                }
             }
             BackendCmd::Logout(ch) => {
                 let result = if detect_mode(&shared).await == Mode::Server {
@@ -262,10 +268,10 @@ async fn worker_loop(
                         .await
                         .map(|_| ())
                 } else {
-                    Ok(())
+                    Err("Web 演示模式没有可退出的账号".into())
                 };
                 refresh_login(&shared, &ev_tx).await;
-                let _ = ev_tx.send(BackendEvent::LoginFinished {
+                let _ = ev_tx.send(BackendEvent::LogoutFinished {
                     channel: ch,
                     result,
                 });
@@ -287,7 +293,11 @@ async fn worker_loop(
                 });
             }
             // The web build has no image button; `pask-web` takes no images.
-            BackendCmd::Ask { question, images: _, channels } => {
+            BackendCmd::Ask {
+                question,
+                images: _,
+                channels,
+            } => {
                 shared.cancel.set(false);
                 let turn = shared.turn.get() + 1;
                 shared.turn.set(turn);
@@ -345,6 +355,9 @@ fn event_from_json(v: &Value) -> Option<(Option<Channel>, BackendEvent)> {
                 total_ms: v["total_ms"].as_u64().unwrap_or(0),
             },
         )),
+        ("conversation_state", _) => {
+            Some((None, BackendEvent::ConversationState(v["state"].clone())))
+        }
         ("turn_done", _) => Some((None, BackendEvent::TurnDone)),
         _ => None,
     }
@@ -354,6 +367,7 @@ fn event_from_json(v: &Value) -> Option<(Option<Channel>, BackendEvent)> {
 fn deliver(
     data: &str,
     finished: &mut Vec<Channel>,
+    shared: &Shared,
     ev_tx: &mpsc::UnboundedSender<BackendEvent>,
 ) {
     let Ok(v) = serde_json::from_str::<Value>(data) else {
@@ -368,6 +382,9 @@ fn deliver(
         {
             finished.push(ch);
         }
+        if let BackendEvent::ConversationState(ref state) = ev {
+            crate::conversations::merge_resume(&mut shared.resume.borrow_mut(), state);
+        }
         // The caller sends TurnDone itself once the turn is wrapped up.
         if !matches!(ev, BackendEvent::TurnDone) {
             let _ = ev_tx.send(ev);
@@ -379,7 +396,7 @@ fn deliver(
 enum TurnEnd {
     /// The stream ended (normally, or the connection broke mid-turn).
     Ended,
-    /// Stop or Reset ended the turn.
+    /// Stop ended the turn.
     Stopped,
     /// `/api/ask/stream` is not available: an older `pask-web`.
     NoStreamEndpoint,
@@ -396,14 +413,27 @@ async fn run_server_turn(
     cmd_rx: &mut mpsc::UnboundedReceiver<BackendCmd>,
     ev_tx: &mpsc::UnboundedSender<BackendEvent>,
 ) {
+    if !shared.supports_resume.get() {
+        for &channel in channels {
+            let _ = ev_tx.send(BackendEvent::ChannelDone {
+                channel,
+                answer: Err("请将 pask-web 更新到与前端相同的版本以使用会话历史。".into()),
+                first_ms: None,
+                total_ms: 0,
+            });
+        }
+        let _ = ev_tx.send(BackendEvent::TurnDone);
+        return;
+    }
     let body = json!({
         "question": question,
         "channels": channels.iter().map(|c| c.id()).collect::<Vec<_>>(),
+        "conversation_state": shared.resume.borrow().clone(),
     });
     let started = Instant::now();
     let mut finished: Vec<Channel> = Vec::new();
     let end = stream::run(shared, turn, &body, cmd_rx, |data| {
-        deliver(data, &mut finished, ev_tx)
+        deliver(data, &mut finished, shared, ev_tx)
     })
     .await;
     *shared.abort.borrow_mut() = None;
@@ -487,7 +517,7 @@ async fn run_legacy_turn(
             }
             cmd = cmd_rx.recv() => {
                 match cmd {
-                    Some(BackendCmd::Stop | BackendCmd::Reset) | None => break None,
+                    Some(BackendCmd::Stop) | None => break None,
                     Some(_) => {}
                 }
             }
@@ -510,7 +540,7 @@ async fn run_legacy_turn(
             let text = String::from_utf8_lossy(&bytes);
             let mut finished: Vec<Channel> = Vec::new();
             for line in text.lines().filter(|l| !l.trim().is_empty()) {
-                deliver(line, &mut finished, ev_tx);
+                deliver(line, &mut finished, shared, ev_tx);
             }
             let total_ms = started.elapsed().as_millis() as u64;
             for &ch in channels {
@@ -572,7 +602,7 @@ async fn run_mock_turn(
         let stopped = tokio::select! {
             _ = timer(Duration::from_millis(18)) => shared.cancel.get(),
             maybe_cmd = cmd_rx.recv() => {
-                matches!(maybe_cmd, Some(BackendCmd::Stop | BackendCmd::Reset) | None)
+                matches!(maybe_cmd, Some(BackendCmd::Stop) | None)
             }
         };
         if stopped {
@@ -585,6 +615,9 @@ async fn run_mock_turn(
                     });
                 }
             }
+            let _ = ev_tx.send(BackendEvent::ConversationState(
+                crate::conversations::mock_state(&shared.mock_turns.borrow()),
+            ));
             let _ = ev_tx.send(BackendEvent::TurnDone);
             return;
         }
@@ -612,6 +645,9 @@ async fn run_mock_turn(
         }
     }
 
+    let _ = ev_tx.send(BackendEvent::ConversationState(
+        crate::conversations::mock_state(&shared.mock_turns.borrow()),
+    ));
     let _ = ev_tx.send(BackendEvent::TurnDone);
 }
 
@@ -641,7 +677,6 @@ fn mock_answer_for(ch: Channel, question: &str, turn_no: usize) -> String {
     }
 }
 
-
 mod stream {
     use std::rc::Rc;
     use std::time::Duration;
@@ -667,7 +702,11 @@ mod stream {
 
     fn js_err(e: JsValue) -> String {
         e.as_string()
-            .or_else(|| js_sys::Reflect::get(&e, &JsValue::from_str("message")).ok().and_then(|m| m.as_string()))
+            .or_else(|| {
+                js_sys::Reflect::get(&e, &JsValue::from_str("message"))
+                    .ok()
+                    .and_then(|m| m.as_string())
+            })
             .unwrap_or_else(|| format!("{e:?}"))
     }
 
@@ -702,7 +741,7 @@ mod stream {
                 }
                 cmd = cmd_rx.recv() => {
                     match cmd {
-                        Some(BackendCmd::Stop | BackendCmd::Reset) | None => return Step::Stop,
+                        Some(BackendCmd::Stop) | None => return Step::Stop,
                         // Other commands (login, refresh) are not handled mid-turn.
                         Some(_) => {}
                     }
@@ -742,7 +781,14 @@ mod stream {
             let _ = shared;
         };
 
-        let resp = match until_stopped(JsFuture::from(window.fetch_with_str_and_init("/api/ask/stream", &init)), shared, turn, cmd_rx).await {
+        let resp = match until_stopped(
+            JsFuture::from(window.fetch_with_str_and_init("/api/ask/stream", &init)),
+            shared,
+            turn,
+            cmd_rx,
+        )
+        .await
+        {
             Step::Value(Ok(v)) => v,
             Step::Value(Err(e)) => {
                 return if is_abort(&e) || shared.cancel.get() {
@@ -780,13 +826,14 @@ mod stream {
         let mut parser = SseParser::new();
 
         loop {
-            let read = match until_stopped(JsFuture::from(reader.read()), shared, turn, cmd_rx).await {
-                Step::Value(r) => r,
-                Step::Stop => {
-                    ctrl.abort();
-                    return TurnEnd::Stopped;
-                }
-            };
+            let read =
+                match until_stopped(JsFuture::from(reader.read()), shared, turn, cmd_rx).await {
+                    Step::Value(r) => r,
+                    Step::Stop => {
+                        ctrl.abort();
+                        return TurnEnd::Stopped;
+                    }
+                };
             let chunk = match read {
                 Ok(v) => v,
                 Err(e) => {

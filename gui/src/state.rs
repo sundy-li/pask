@@ -3,7 +3,7 @@
 use pask_cli::{Channel, LoginState};
 
 /// Execution status of a channel column for the latest question.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ColumnStatus {
     Idle,
     Answering,
@@ -13,7 +13,7 @@ pub enum ColumnStatus {
 }
 
 /// One question/answer turn inside a channel column.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TurnEntry {
     pub id: usize,
     pub question: String,
@@ -22,6 +22,7 @@ pub struct TurnEntry {
     pub sources: Option<String>,
     pub related: Vec<String>,
     /// The images sent with the question, as `data:` URIs for the thumbnails.
+    #[serde(skip)]
     pub images: Vec<String>,
 }
 
@@ -149,7 +150,6 @@ pub fn cycle_focus(visible: &[Channel], current: Channel, forward: bool) -> Chan
     };
     visible[next_idx]
 }
-
 
 /// Responsive layout mode for pask-gui.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -409,13 +409,22 @@ mod follow_up_tests {
 
     #[test]
     fn resolve_layout_mode_respects_override_os_and_width() {
-        assert_eq!(resolve_layout_mode(Some("mobile"), false, 1280.0), LayoutMode::Mobile);
-        assert_eq!(resolve_layout_mode(Some("desktop"), true, 412.0), LayoutMode::Desktop);
+        assert_eq!(
+            resolve_layout_mode(Some("mobile"), false, 1280.0),
+            LayoutMode::Mobile
+        );
+        assert_eq!(
+            resolve_layout_mode(Some("desktop"), true, 412.0),
+            LayoutMode::Desktop
+        );
         assert_eq!(resolve_layout_mode(None, true, 1280.0), LayoutMode::Mobile);
         assert_eq!(resolve_layout_mode(None, false, 412.0), LayoutMode::Mobile);
         assert_eq!(resolve_layout_mode(None, false, 719.0), LayoutMode::Mobile);
         assert_eq!(resolve_layout_mode(None, false, 720.0), LayoutMode::Desktop);
-        assert_eq!(resolve_layout_mode(None, false, 1280.0), LayoutMode::Desktop);
+        assert_eq!(
+            resolve_layout_mode(None, false, 1280.0),
+            LayoutMode::Desktop
+        );
         // Zero width (before initial layout measurement) should not falsely flip desktop to mobile
         assert_eq!(resolve_layout_mode(None, false, 0.0), LayoutMode::Desktop);
     }

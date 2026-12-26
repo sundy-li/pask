@@ -3136,7 +3136,7 @@ dependencies = [
 
 [[package]]
 name = "pask-cli"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "aes",
  "anyhow",
@@ -3169,7 +3169,7 @@ dependencies = [
 
 [[package]]
 name = "pask-gui"
-version = "0.2.0"
+version = "0.3.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
@@ -3187,6 +3187,7 @@ dependencies = [
  "nsh-platform-macos",
  "nsh-platform-windows",
  "pask-cli",
+ "serde",
  "serde_json",
  "tokio",
  "wasm-bindgen",

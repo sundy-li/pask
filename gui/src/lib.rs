@@ -14,16 +14,18 @@ pub mod backend;
 #[cfg(target_arch = "wasm32")]
 #[path = "backend_web.rs"]
 pub mod backend;
+#[doc(hidden)]
+pub mod conversations;
 pub mod desktop;
 pub mod mobile;
 pub mod palette;
 pub mod sse;
 pub mod state;
 
+use nsh_core::time::Instant;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::time::Duration;
-use nsh_core::time::Instant;
 
 use nsh_core::element::desktop::window as app_window;
 use nsh_core::platform::Os;
@@ -96,6 +98,22 @@ fn default_window_size() -> Size<Points> {
     size(px(1280.0), px(800.0))
 }
 
+fn copy_answer(text: String, key: (Channel, usize), copied_turn: Signal<Option<(Channel, usize)>>) {
+    if text.trim().is_empty() {
+        return;
+    }
+    spawn(async move {
+        if !matches!(set_clipboard_text(text).await, ClipboardWrite::Failed) {
+            copied_turn.set(Some(key));
+            set_timeout(Duration::from_millis(1500), move || {
+                if copied_turn.get() == Some(key) {
+                    copied_turn.set(None);
+                }
+            });
+        }
+    });
+}
+
 fn initial_theme_mode() -> ThemeMode {
     match std::env::var("PASK_GUI_THEME")
         .unwrap_or_default()
@@ -146,7 +164,14 @@ pub fn App() -> impl IntoElement {
     let input_text: Signal<String> = signal(String::new());
     // Images attached to the next question (`attach`).
     let attachments: Signal<Vec<Image>> = signal(Vec::new());
+    // Up/down recalls prompts; History opens a saved conversation instead.
     let history: Signal<Vec<String>> = signal(Vec::new());
+    let saved = conversations::load();
+    let last_chat_id = signal(saved.iter().map(|chat| chat.id).max().unwrap_or(0));
+    let conversations = signal(saved);
+    let active_chat: Signal<Option<usize>> = signal(None);
+    let chat_questions: Signal<Vec<String>> = signal(Vec::new());
+    let resume = signal(serde_json::json!({}));
     let history_idx: Signal<Option<usize>> = signal(None);
     let draft_before_history: Signal<String> = signal(String::new());
 
@@ -154,7 +179,7 @@ pub fn App() -> impl IntoElement {
     let turn_started: Signal<Option<Instant>> = signal(None);
     let turn_counter: Signal<usize> = signal(0);
     let notice: Signal<Option<String>> = signal(None);
-    let copied_channel: Signal<Option<Channel>> = signal(None);
+    let copied_turn: Signal<Option<(Channel, usize)>> = signal(None);
     let logging_in_channel: Signal<Option<Channel>> = signal(None);
 
     let mut initial_cols = HashMap::new();
@@ -189,20 +214,54 @@ pub fn App() -> impl IntoElement {
     let do_reset = {
         let backend = backend.clone();
         move || {
-            backend.send(BackendCmd::Reset);
-            answering.set(false);
-            turn_started.set(None);
-            columns.update(|map| {
-                for col in map.values_mut() {
-                    col.status = ColumnStatus::Idle;
-                    col.first_ms = None;
-                    col.total_ms = 0;
-                    col.turns.clear();
-                }
-            });
+            if answering.get() {
+                notice.set(Some("Already answering — click Stop first".into()));
+                return;
+            }
+            let empty = serde_json::json!({});
+            backend.send(BackendCmd::Restore(empty.clone()));
+            resume.set(empty);
+            active_chat.set(None);
+            chat_questions.set(Vec::new());
+            columns.update(conversations::clear);
+            input_text.set(String::new());
+            attachments.set(Vec::new());
+            history_idx.set(None);
+            copied_turn.set(None);
+            show_history_panel.set(false);
             notice.set(Some("Started a new conversation".into()));
         }
     };
+
+    let open_chat: Rc<dyn Fn(usize)> = Rc::new(move |id| {
+        if answering.get() {
+            notice.set(Some("Already answering — click Stop first".into()));
+            return;
+        }
+        conversations.with(|list| {
+            let Some(chat) = list.iter().find(|chat| chat.id == id) else {
+                return;
+            };
+            active_chat.set(Some(id));
+            chat_questions.set(chat.questions.clone());
+            resume.set(chat.resume.clone());
+            backend_stored.with(|b| b.send(BackendCmd::Restore(chat.resume.clone())));
+            columns.update(|map| chat.restore(map));
+            turn_counter.update(|n| *n = (*n).max(chat.last_turn_id()));
+            selected_channels.set(chat.channels.clone());
+            if let Some(&ch) = chat.channels.first() {
+                focused_channel.set(ch);
+                mobile_tab.set(MobileTab::Channel(ch));
+            }
+            solo_mode.set(false);
+            input_text.set(String::new());
+            attachments.set(Vec::new());
+            history_idx.set(None);
+            copied_turn.set(None);
+            show_history_panel.set(false);
+            notice.set(None);
+        });
+    });
 
     // Helper closure for submitting a question or slash command.
     let submit_question = {
@@ -252,6 +311,13 @@ pub fn App() -> impl IntoElement {
                 }
             });
 
+            if active_chat.get().is_none() {
+                let id = last_chat_id.get() + 1;
+                last_chat_id.set(id);
+                active_chat.set(Some(id));
+            }
+            chat_questions.update(|questions| questions.push(q.clone()));
+
             let images = attachments.get();
             attachments.set(Vec::new());
             let image_uris: Vec<String> = images.iter().map(attach::data_uri).collect();
@@ -263,7 +329,9 @@ pub fn App() -> impl IntoElement {
             answering.set(true);
             notice.set(None);
             if !images.is_empty() && !targets.iter().any(|ch| ch.supports_images()) {
-                notice.set(Some("图片目前只能发给豆包，其他渠道会回答“暂不支持图片”".into()));
+                notice.set(Some(
+                    "图片目前只能发给豆包，其他渠道会回答“暂不支持图片”".into(),
+                ));
             }
 
             columns.update(|map| {
@@ -321,6 +389,20 @@ pub fn App() -> impl IntoElement {
                             notice.set(Some(format!("{} login failed: {err}", channel.label())))
                         }
                     }
+                }
+                BackendEvent::LogoutFinished { channel, result } => {
+                    let still_logged_in = columns.with(|map| {
+                        map.get(&channel)
+                            .is_some_and(|col| col.login_state == LoginState::LoggedIn)
+                    });
+                    let message = match result {
+                        Err(err) => format!("{} 退出失败：{err}", channel.label()),
+                        Ok(()) if still_logged_in && channel == Channel::Metaso =>
+                            "已清除秘塔保存的会话，但仍在使用 [metaso] cookie。移除该配置后才能以访客身份使用。".into(),
+                        Ok(()) if still_logged_in => format!("已清除 {} 保存的会话，但仍有其他配置提供登录凭据。", channel.label()),
+                        Ok(()) => format!("已退出 {}", channel.label()),
+                    };
+                    notice.set(Some(message));
                 }
                 BackendEvent::Delta {
                     channel,
@@ -382,9 +464,37 @@ pub fn App() -> impl IntoElement {
                         }
                     });
                 }
+                BackendEvent::ConversationState(updates) => {
+                    resume.update(|state| conversations::merge_resume(state, &updates));
+                }
                 BackendEvent::TurnDone => {
-                    answering.set(false);
+                    if let Some(id) = active_chat.get() {
+                        let entry = columns.with(|map| {
+                            let mut channels = selected_channels.get();
+                            for &ch in Channel::ALL {
+                                if !channels.contains(&ch)
+                                    && map.get(&ch).is_some_and(|c| !c.turns.is_empty())
+                                {
+                                    channels.push(ch);
+                                }
+                            }
+                            conversations::Conversation::capture(
+                                id,
+                                chat_questions.get(),
+                                channels,
+                                resume.get(),
+                                map,
+                            )
+                        });
+                        conversations.update(|list| conversations::record(list, entry));
+                        if !conversations.with(|list| conversations::save(list)) {
+                            notice.set(Some(
+                                "本地存储空间不足，部分历史仅在本次运行中保留。".into(),
+                            ));
+                        }
+                    }
                     turn_started.set(None);
+                    answering.set(false);
                 }
             }
         }
@@ -498,6 +608,8 @@ pub fn App() -> impl IntoElement {
     let reset_rc: Rc<dyn Fn()> = Rc::new(do_reset.clone());
 
     let sidebar_preference: Signal<Option<bool>> = signal(None);
+    let sidebar_width = signal(desktop::SIDEBAR_W);
+    let channel_widths = signal(HashMap::new());
 
     let desktop_props = desktop::DesktopAppProps {
         selected_channels,
@@ -507,12 +619,16 @@ pub fn App() -> impl IntoElement {
         show_login_panel,
         show_history_panel,
         sidebar_preference,
+        sidebar_width,
+        channel_widths,
         input_text,
         attachments,
-        history,
+        conversations,
+        active_chat,
+        open_chat: open_chat.clone(),
         answering,
         notice,
-        copied_channel,
+        copied_turn,
         logging_in_channel,
         columns,
         backend_stored,
@@ -531,10 +647,12 @@ pub fn App() -> impl IntoElement {
         show_history_panel,
         input_text,
         attachments,
-        history,
+        conversations,
+        active_chat,
+        open_chat,
         answering,
         notice,
-        copied_channel,
+        copied_turn,
         logging_in_channel,
         columns,
         backend_stored,

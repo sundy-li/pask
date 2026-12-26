@@ -6,7 +6,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
-use pask_cli::{Answer, Channel, Clients, Image, LoginState, channel_login_status, config, connect_channel, login};
+use pask_cli::{
+    Answer, Channel, Clients, Image, LoginState, channel_login_status, config, connect_channel,
+    login,
+};
 use tokio::sync::mpsc;
 
 /// Commands sent from the UI to the background worker.
@@ -18,7 +21,7 @@ pub enum BackendCmd {
         channels: Vec<Channel>,
     },
     Stop,
-    Reset,
+    Restore(serde_json::Value),
     Login(Channel),
     Logout(Channel),
     RefreshLogin,
@@ -42,10 +45,15 @@ pub enum BackendEvent {
         channel: Channel,
         total_ms: u64,
     },
+    ConversationState(serde_json::Value),
     TurnDone,
     LoginStatus(Vec<(Channel, LoginState)>),
     LoginStarted(Channel),
     LoginFinished {
+        channel: Channel,
+        result: Result<(), String>,
+    },
+    LogoutFinished {
         channel: Channel,
         result: Result<(), String>,
     },
@@ -128,20 +136,30 @@ async fn worker_loop(
     mock_mode: bool,
 ) {
     let (mut cfg, _, _) = load_config_and_kagi();
-    let _ = ev_tx.send(BackendEvent::LoginStatus(collect_login_status(&cfg, mock_mode)));
+    let _ = ev_tx.send(BackendEvent::LoginStatus(collect_login_status(
+        &cfg, mock_mode,
+    )));
 
     let mut clients = Clients::default();
     let mut mock_turns: HashMap<Channel, usize> = HashMap::new();
+    let mut resume = serde_json::json!({});
 
     while let Some(cmd) = cmd_rx.recv().await {
         match cmd {
             BackendCmd::RefreshLogin => {
-                (cfg, _, _) = load_config_and_kagi();
-                let _ = ev_tx.send(BackendEvent::LoginStatus(collect_login_status(&cfg, mock_mode)));
+                let (fresh, _, _) = load_config_and_kagi();
+                if cfg.metaso.cookie != fresh.metaso.cookie {
+                    clients.disconnect(Channel::Metaso);
+                }
+                cfg = fresh;
+                let _ = ev_tx.send(BackendEvent::LoginStatus(collect_login_status(
+                    &cfg, mock_mode,
+                )));
             }
-            BackendCmd::Reset => {
-                clients.reset();
-                mock_turns.clear();
+            BackendCmd::Restore(state) => {
+                clients = Clients::default();
+                mock_turns = crate::conversations::mock_turns(&state);
+                resume = state;
             }
             BackendCmd::Logout(ch) => {
                 let res = if mock_mode {
@@ -151,8 +169,13 @@ async fn worker_loop(
                 };
                 clients.disconnect(ch);
                 (cfg, _, _) = load_config_and_kagi();
-                let _ = ev_tx.send(BackendEvent::LoginStatus(collect_login_status(&cfg, mock_mode)));
-                let _ = ev_tx.send(BackendEvent::LoginFinished { channel: ch, result: res });
+                let _ = ev_tx.send(BackendEvent::LoginStatus(collect_login_status(
+                    &cfg, mock_mode,
+                )));
+                let _ = ev_tx.send(BackendEvent::LogoutFinished {
+                    channel: ch,
+                    result: res,
+                });
             }
             BackendCmd::Login(ch) => {
                 let _ = ev_tx.send(BackendEvent::LoginStarted(ch));
@@ -166,13 +189,30 @@ async fn worker_loop(
                 };
                 clients.disconnect(ch);
                 (cfg, _, _) = load_config_and_kagi();
-                let _ = ev_tx.send(BackendEvent::LoginStatus(collect_login_status(&cfg, mock_mode)));
-                let _ = ev_tx.send(BackendEvent::LoginFinished { channel: ch, result: res });
+                let _ = ev_tx.send(BackendEvent::LoginStatus(collect_login_status(
+                    &cfg, mock_mode,
+                )));
+                let _ = ev_tx.send(BackendEvent::LoginFinished {
+                    channel: ch,
+                    result: res,
+                });
             }
             BackendCmd::Stop => {}
-            BackendCmd::Ask { question, images, channels } => {
+            BackendCmd::Ask {
+                question,
+                images,
+                channels,
+            } => {
                 if mock_mode {
-                    run_mock_turn(&question, images.len(), &channels, &mut mock_turns, &mut cmd_rx, &ev_tx).await;
+                    run_mock_turn(
+                        &question,
+                        images.len(),
+                        &channels,
+                        &mut mock_turns,
+                        &mut cmd_rx,
+                        &ev_tx,
+                    )
+                    .await;
                     continue;
                 }
 
@@ -185,7 +225,7 @@ async fn worker_loop(
                         let r = connect_channel(
                             &mut clients,
                             ch,
-                            None,
+                            crate::conversations::channel_resume(&resume, ch),
                             &cfg,
                             cfg_path.as_deref(),
                             kagi_session.as_deref(),
@@ -202,7 +242,9 @@ async fn worker_loop(
                 let ev_tx_delta = ev_tx.clone();
                 let on_delta = |ch: Channel, d: &str| {
                     let mut guard = first_seen.lock().unwrap();
-                    let first_ms = *guard.entry(ch).or_insert_with(|| started.elapsed().as_millis() as u64);
+                    let first_ms = *guard
+                        .entry(ch)
+                        .or_insert_with(|| started.elapsed().as_millis() as u64);
                     let _ = ev_tx_delta.send(BackendEvent::Delta {
                         channel: ch,
                         delta: d.to_string(),
@@ -231,7 +273,7 @@ async fn worker_loop(
                             None => break,
                         },
                         maybe_cmd = cmd_rx.recv() => match maybe_cmd {
-                            Some(BackendCmd::Stop | BackendCmd::Reset) | None => {
+                            Some(BackendCmd::Stop) | None => {
                                 stopped = true;
                                 break;
                             }
@@ -244,9 +286,15 @@ async fn worker_loop(
                 if stopped {
                     let total_ms = started.elapsed().as_millis() as u64;
                     for ch in remaining {
-                        let _ = ev_tx.send(BackendEvent::ChannelStopped { channel: ch, total_ms });
+                        let _ = ev_tx.send(BackendEvent::ChannelStopped {
+                            channel: ch,
+                            total_ms,
+                        });
                     }
                 }
+                let state = clients.state();
+                crate::conversations::merge_resume(&mut resume, &state);
+                let _ = ev_tx.send(BackendEvent::ConversationState(state));
                 let _ = ev_tx.send(BackendEvent::TurnDone);
             }
         }
@@ -286,13 +334,14 @@ async fn run_mock_turn(
         tokio::select! {
             _ = tokio::time::sleep(Duration::from_millis(18)) => {}
             maybe_cmd = cmd_rx.recv() => {
-                if matches!(maybe_cmd, Some(BackendCmd::Stop | BackendCmd::Reset) | None) {
+                if matches!(maybe_cmd, Some(BackendCmd::Stop) | None) {
                     let total_ms = started.elapsed().as_millis() as u64;
                     for &ch in channels {
                         if !done_set.contains(&ch) {
                             let _ = ev_tx.send(BackendEvent::ChannelStopped { channel: ch, total_ms });
                         }
                     }
+                    let _ = ev_tx.send(BackendEvent::ConversationState(crate::conversations::mock_state(turns)));
                     let _ = ev_tx.send(BackendEvent::TurnDone);
                     return;
                 }
@@ -322,6 +371,9 @@ async fn run_mock_turn(
         }
     }
 
+    let _ = ev_tx.send(BackendEvent::ConversationState(
+        crate::conversations::mock_state(turns),
+    ));
     let _ = ev_tx.send(BackendEvent::TurnDone);
 }
 

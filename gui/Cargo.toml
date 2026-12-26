@@ -1,6 +1,6 @@
 [package]
 name = "pask-gui"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 publish = false
 description = "Cross-platform native desktop GUI for pask built with Native Shell (NSH)"
@@ -12,6 +12,7 @@ nsh-core = "0.11.0"
 nsh-base = { version = "0.11.0", default-features = false, features = ["highlight"] }
 futures-util = "0.3.34"
 env_logger = "0.11"
+serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 base64 = "0.22"
 

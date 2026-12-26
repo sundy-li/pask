@@ -4,7 +4,7 @@ default-members = ["."]
 
 [package]
 name = "pask-cli"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
 description = "Ask several web AI search engines (元宝, 秘塔, 智谱, Kimi, Kagi, ChatGPT, Gemini) at once, side by side in the terminal"
 license = "MIT OR Apache-2.0"

@@ -89,6 +89,53 @@ test("pins the channel selection regardless of the saved config", async () => {
   expect(hasText(app, "豆包 · Ready")).toBe(false);
 });
 
+test("drags the sidebar and remembers its width when reopened", async () => {
+  const app = await openPinned();
+  const sidebar = "id:desktop-sidebar";
+  const handle = "label:调整侧栏宽度";
+  const initial = app.layout(sidebar)!.width;
+  const inputBefore = app.layout("id:desktop-composer")!.x;
+  await app.drag(handle, { x: 72, y: 0 });
+  const widened = app.layout(sidebar)!.width;
+  expect(widened).toBeGreaterThan(initial + 50);
+  expect(app.layout("id:desktop-composer")!.x).toBeGreaterThan(inputBefore);
+  await app.press("id:sidebar-toggle");
+  await app.waitFor(sidebar, { state: "gone" });
+  await app.press("id:sidebar-toggle");
+  await app.waitFor(sidebar);
+  expect(app.layout(sidebar)!.width).toBe(widened);
+  await app.drag(handle, { x: -250, y: 0 });
+  expect(app.layout(sidebar)!.width).toBe(184);
+});
+
+test("drags channel widths independently and preserves them across Solo", async () => {
+  const app = await openPinned();
+  await app.type("id:question-input", "Rust quickselect");
+  await app.press("id:desktop-send-btn");
+  await app.waitFor("label:发送");
+  const column = (index: number) => app.layout(`id:desktop-answer-column >> nth=${index}`)!;
+  const handles = "label:/^调整.+列宽$/";
+  const before = column(0).width;
+  await app.drag(`${handles} >> nth=0`, { x: 85, y: 0 });
+  const widened = column(0).width;
+  expect(widened).toBeGreaterThan(before + 60);
+  const secondBefore = column(1).width;
+  await app.drag(`${handles} >> nth=1`, { x: 40, y: 0 });
+  expect(column(1).width).toBeGreaterThan(secondBefore + 25);
+  expect(column(0).width).toBe(widened);
+  await app.press("text:Solo >> nth=0");
+  await app.waitFor("text:All Columns");
+  expect(app.count(handles)).toBe(0);
+  expect(column(0).width).toBeGreaterThan(widened);
+  await app.press("text:All Columns");
+  await app.waitFor(`${handles} >> nth=0`);
+  expect(column(0).width).toBe(widened);
+
+  await app.drag(`${handles} >> nth=0`, { x: -220, y: 0 });
+  expect(column(0).width).toBe(240);
+  expect(column(1).width).toBeGreaterThan(secondBefore + 25);
+});
+
 test("preserves answer column width on a narrow desktop", async () => {
   const app = await openPinned();
   await app.type("id:question-input", "Rust quickselect");
@@ -135,24 +182,63 @@ test("streams side-by-side answers, supports follow-up and new chat in mock mode
   await app.type("id:question-input", "时间复杂度");
   await app.press("id:desktop-send-btn");
   await app.waitFor("（第 2 轮追问上下文已保持）", { timeout: 5000 });
-  await app.waitUntil(() => hasText(app, "History (2)"));
+  await app.waitFor("label:发送", { timeout: 5000 });
+  expect(app.count("id:desktop-history-item")).toBe(1);
+  await app.waitFor("Rust quickselect · 2 轮");
+
+  // The two answers in one channel copy different Markdown, not the latest answer twice.
+  const copy = "id:desktop-answer-column >> nth=0 >> id:desktop-answer-copy";
+  expect(app.count(copy)).toBe(2);
+  await app.press(`${copy} >> nth=0`);
+  await app.waitUntil(() => app.clipboard()?.includes("Rust quickselect") ?? false);
+  await app.scroll("id:desktop-answer-scroll >> nth=0", 430);
+  await app.press(`${copy} >> nth=1`);
+  await app.waitUntil(() => app.clipboard()?.includes("第 2 轮追问上下文已保持") ?? false);
 
   // Reset conversation: every pinned column goes back to its Ready placeholder
-  await app.waitFor("label:发送", { timeout: 5000 });
   await app.press("id:desktop-new-chat");
   await app.waitFor("id:desktop-welcome");
   for (const label of PINNED_CHANNELS) {
     await app.waitUntil(() => hasText(app, `${label} · Ready`));
   }
+  expect(app.count("id:desktop-history-item")).toBe(1);
+
+  await app.type("id:question-input", "Separate conversation");
+  await app.press("id:desktop-send-btn");
+  await app.waitFor("Separate conversation · 1 轮");
   expect(app.count("id:desktop-history-item")).toBe(2);
+  expect(hasText(app, "（第 2 轮追问上下文已保持）")).toBe(false);
 
   await app.press("id:sidebar-toggle");
   await app.waitFor("id:desktop-sidebar", { state: "gone" });
   await app.press("id:sidebar-toggle");
   await app.waitFor("id:desktop-sidebar");
-  await app.press("id:desktop-history-item >> nth=0");
-  expect(app.value("id:question-input")).toBe("时间复杂度");
-  expect(app.count("id:desktop-welcome")).toBe(1);
+  await app.press("id:desktop-history-item >> nth=1");
+  await app.waitFor("（第 2 轮追问上下文已保持）");
+  expect(app.value("id:question-input")).toBe("");
+  expect(app.count("id:desktop-welcome")).toBe(0);
+  expect(app.count(copy)).toBe(2);
+
+  await app.type("id:question-input", "恢复后追问");
+  await app.press("id:desktop-send-btn");
+  await app.waitFor("（第 3 轮追问上下文已保持）");
+  await app.waitFor("Rust quickselect · 3 轮");
+  expect(app.count("id:desktop-history-item")).toBe(2);
+
+  // Seed a fresh app from the stored history, with one channel mapping missing.
+  const key = "pask.conversations.v1";
+  const saved = JSON.parse(app.storage()[key]);
+  delete saved[0].resume.mock.metaso;
+  const reopened = await open(".", {
+    width: 1280, height: 800, storage: { [key]: JSON.stringify(saved) },
+  });
+  await reopened.waitFor("id:desktop-welcome");
+  await reopened.press("id:desktop-history-item >> nth=0");
+  await reopened.waitFor("（第 3 轮追问上下文已保持）");
+  await reopened.type("id:question-input", "重启后追问");
+  await reopened.press("id:desktop-send-btn");
+  await reopened.waitFor("Rust quickselect · 4 轮");
+  expect(reopened.count("text:（第 4 轮追问上下文已保持）")).toBe(2);
 });
 
 
@@ -257,12 +343,14 @@ test("mobile/android viewport streams answers, switches channel tabs, and suppor
   await app.waitFor("秘塔 · 搜索综合", { timeout: 5000 });
   await app.waitFor("智谱清言 · 解析", { timeout: 5000 });
 
-  // History shows the question inside Settings; tapping it fills the input
+  // History opens the saved conversation, without filling or submitting the composer.
   await app.press("id:mobile-composer-channels");
   await app.waitFor("id:mobile-settings-done");
   await app.waitUntil(() => app.texts().some((t) => t.startsWith("历史记录")));
   await app.press("id:mobile-history-item");
   await app.waitFor("id:mobile-settings-done", { state: "gone" });
+  await app.waitFor("元宝 · 回答");
+  expect(app.value("id:question-input")).toBe("");
 
   // New Chat from Settings resets back to empty state and closes the sheet
   await app.press("id:mobile-composer-channels");

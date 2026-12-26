@@ -83,6 +83,8 @@ pask logout kimi                # forget the saved session
 
 `pask login <channel>` opens a Chrome, Edge, Chromium or ego lite window on the site and waits while you log in there yourself (QR code, SMS, captcha: whatever the site asks). Once the site's cookies or localStorage show a login, pask saves them, closes the window, and exits. Ctrl-C, closing the window, or 15 minutes without a login cancels it.
 
+`pask logout <channel>` deletes only the saved login file. It does not sign the browser out or clear credentials supplied in config or the environment. For 秘塔, if `[metaso] cookie` is still set, remove that key to return to guest mode.
+
 `gpt` and `gemini` sign in through Google's page, which refuses a browser that has a DevTools port open ("This browser or app may not be secure"). For them the window opens without the port: log in, then press Enter in the terminal (or quit the browser). pask then stops that browser, opens the same profile again with the port for a moment, reads the login, and closes it.
 
 pask opens the first of: `--browser`, `[browser] path`, your system default browser when it is Chrome, Edge, Chromium or ego lite, and the first of those installed. If a site's captcha misbehaves in one browser, try another with `--browser`.

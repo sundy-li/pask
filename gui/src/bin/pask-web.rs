@@ -36,10 +36,10 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
-use pask_gui::sse;
 use pask_cli::{
     Answer, Channel, Clients, LoginState, channel_login_status, config, connect_channel, login,
 };
+use pask_gui::sse;
 use serde_json::{Value, json};
 use tokio::net::TcpListener;
 use tokio::sync::{Mutex, mpsc};
@@ -221,7 +221,7 @@ async fn handle_api(
     match (method, api) {
         (Method::GET, "health") => json_response(
             StatusCode::OK,
-            json!({ "server": "pask-web", "mock": app.mock }),
+            json!({ "server": "pask-web", "mock": app.mock, "conversation_state": true }),
         ),
         (Method::GET, "login-status") => json_response(StatusCode::OK, login_status(app.mock)),
         (Method::POST, "ask") => {
@@ -323,7 +323,15 @@ async fn ask(app: Arc<App>, body: Value) -> Response<Body> {
     // The channel futures are not Send, so the turn runs on this connection's task
     // rather than a spawned one; the events are collected and sent once the turn ends
     // (the browser's fetch hands the page the whole body anyway).
-    run_turn(&question, &channels, &app, &tx, Wire::Ndjson).await;
+    run_turn(
+        &question,
+        &channels,
+        body.get("conversation_state"),
+        &app,
+        &tx,
+        Wire::Ndjson,
+    )
+    .await;
     drop(tx);
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv()
@@ -365,7 +373,15 @@ fn ask_stream(app: Arc<App>, body: Value) -> Response<Body> {
     };
     let (tx, rx) = mpsc::unbounded_channel::<String>();
     tokio::task::spawn_local(async move {
-        run_turn(&question, &channels, &app, &tx, Wire::Sse).await;
+        run_turn(
+            &question,
+            &channels,
+            body.get("conversation_state"),
+            &app,
+            &tx,
+            Wire::Sse,
+        )
+        .await;
     });
     let stream = futures_util::stream::unfold(rx, |mut rx| async move {
         rx.recv()
@@ -401,14 +417,15 @@ fn ask_args(body: &Value) -> Option<(String, Vec<Channel>)> {
 async fn run_turn(
     question: &str,
     channels: &[Channel],
+    resume: Option<&Value>,
     app: &App,
     tx: &mpsc::UnboundedSender<String>,
     wire: Wire,
 ) {
     if app.mock {
-        mock_turn(question, channels, app, tx, wire).await;
+        mock_turn(question, channels, resume, app, tx, wire).await;
     } else {
-        real_turn(question, channels, app, tx, wire).await;
+        real_turn(question, channels, resume, app, tx, wire).await;
     }
 }
 
@@ -444,48 +461,64 @@ fn line(v: Value) -> String {
 async fn real_turn(
     question: &str,
     channels: &[Channel],
+    resume: Option<&Value>,
     app: &App,
     tx: &mpsc::UnboundedSender<String>,
     wire: Wire,
 ) {
-    let mut conv = app.state.lock().await;
-    app.cancel.store(false, Ordering::SeqCst);
+    // Serialize use of the server's account credentials (including token refresh).
+    // Only legacy callers share channel clients; a GUI turn carries its own context.
+    let mut legacy = app.state.lock().await;
+    let mut isolated = Clients::default();
+    let clients = if resume.is_some() {
+        &mut isolated
+    } else {
+        &mut legacy.clients
+    };
+    if tx.is_closed() {
+        return;
+    }
+    if resume.is_none() {
+        app.cancel.store(false, Ordering::SeqCst);
+    }
     let (cfg, cfg_path, kagi_session) = load_config_and_kagi();
     for &ch in channels {
-        if !conv.clients.is_connected(ch) {
+        if !clients.is_connected(ch) {
             let r = connect_channel(
-                &mut conv.clients,
+                clients,
                 ch,
-                None,
+                resume.and_then(|state| pask_gui::conversations::channel_resume(state, ch)),
                 &cfg,
                 cfg_path.as_deref(),
                 kagi_session.as_deref(),
             )
             .await;
             if let Err(e) = r {
-                conv.clients.failed.push((ch, format!("{e:#}")));
+                clients.failed.push((ch, format!("{e:#}")));
             }
         }
     }
 
     let started = Instant::now();
     let first_seen = std::sync::Mutex::new(HashMap::<Channel, u64>::new());
-    let tx = &EventSink { tx: tx.clone(), wire };
+    let tx = &EventSink {
+        tx: tx.clone(),
+        wire,
+    };
     let tx_delta = tx.clone();
     let on_delta = |ch: Channel, d: &str| {
         let mut guard = first_seen.lock().unwrap();
         let first_ms = *guard
             .entry(ch)
             .or_insert_with(|| started.elapsed().as_millis() as u64);
-        tx_delta.send(
-            json!({ "type": "delta", "channel": ch.id(), "delta": d, "first_ms": first_ms }),
-        );
+        tx_delta
+            .send(json!({ "type": "delta", "channel": ch.id(), "delta": d, "first_ms": first_ms }));
     };
 
     let mut remaining: Vec<Channel> = channels.to_vec();
     let mut stopped = false;
     {
-        let mut tasks = conv.clients.ask_selected(question, &[], &on_delta, channels);
+        let mut tasks = clients.ask_selected(question, &[], &on_delta, channels);
         loop {
             tokio::select! {
                 next = tasks.next() => match next {
@@ -508,7 +541,7 @@ async fn real_turn(
                     None => break,
                 },
                 _ = tokio::time::sleep(Duration::from_millis(50)) => {
-                    if app.cancel.load(Ordering::SeqCst) || tx.is_closed() {
+                    if (resume.is_none() && app.cancel.load(Ordering::SeqCst)) || tx.is_closed() {
                         stopped = true;
                         break;
                     }
@@ -519,11 +552,12 @@ async fn real_turn(
     if stopped {
         let total_ms = started.elapsed().as_millis() as u64;
         for ch in remaining {
-            conv.clients.disconnect(ch);
-            tx.send(
-                json!({ "type": "stopped", "channel": ch.id(), "total_ms": total_ms }),
-            );
+            clients.disconnect(ch);
+            tx.send(json!({ "type": "stopped", "channel": ch.id(), "total_ms": total_ms }));
         }
+    }
+    if resume.is_some() {
+        tx.send(json!({ "type": "conversation_state", "state": clients.state() }));
     }
     tx.send(json!({ "type": "turn_done" }));
 }
@@ -531,18 +565,34 @@ async fn real_turn(
 async fn mock_turn(
     question: &str,
     channels: &[Channel],
+    resume: Option<&Value>,
     app: &App,
     tx: &mpsc::UnboundedSender<String>,
     wire: Wire,
 ) {
-    let tx = &EventSink { tx: tx.clone(), wire };
-    app.cancel.store(false, Ordering::SeqCst);
+    let tx = &EventSink {
+        tx: tx.clone(),
+        wire,
+    };
+    if resume.is_none() {
+        app.cancel.store(false, Ordering::SeqCst);
+    }
+    let mut turns = resume
+        .map(pask_gui::conversations::mock_turns)
+        .unwrap_or_default();
     let started = Instant::now();
     let chunks: Vec<(Channel, Vec<String>)> = channels
         .iter()
         .map(|&ch| {
+            let turn = turns.entry(ch).or_default();
+            *turn = turn.saturating_add(1);
+            let followup = if *turn > 1 {
+                format!("第 {turn} 轮追问上下文已保持。\n\n")
+            } else {
+                String::new()
+            };
             let text = format!(
-                "### {} · 回答\n\n已收到问题：**{question}**。（pask-web mock）\n",
+                "### {} · 回答\n\n{followup}已收到问题：**{question}**。（pask-web mock）\n",
                 ch.label()
             );
             (ch, text.split_inclusive('\n').map(str::to_string).collect())
@@ -552,13 +602,11 @@ async fn mock_turn(
     let mut done: Vec<Channel> = Vec::new();
     for step in 0..max_steps {
         tokio::time::sleep(Duration::from_millis(18)).await;
-        if app.cancel.load(Ordering::SeqCst) || tx.is_closed() {
+        if (resume.is_none() && app.cancel.load(Ordering::SeqCst)) || tx.is_closed() {
             let total_ms = started.elapsed().as_millis() as u64;
             for &ch in channels {
                 if !done.contains(&ch) {
-                    tx.send(
-                        json!({ "type": "stopped", "channel": ch.id(), "total_ms": total_ms }),
-                    );
+                    tx.send(json!({ "type": "stopped", "channel": ch.id(), "total_ms": total_ms }));
                 }
             }
             return;
@@ -580,6 +628,9 @@ async fn mock_turn(
                 }));
             }
         }
+    }
+    if resume.is_some() {
+        tx.send(json!({ "type": "conversation_state", "state": pask_gui::conversations::mock_state(&turns) }));
     }
     tx.send(json!({ "type": "turn_done" }));
 }

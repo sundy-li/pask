@@ -1,6 +1,6 @@
 //! Desktop and Web layout for pask-gui.
 //!
-//! A workspace layout: a left sidebar (brand, New Chat, recent questions,
+//! A workspace layout: a left sidebar (brand, New Chat, saved conversations,
 //! channel selection with login dots, Logins and Theme), a quiet top bar over
 //! the main canvas, a centered welcome state before the first question,
 //! side-by-side answer cards, and a rounded composer anchored at the bottom
@@ -8,10 +8,9 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
-use std::time::Duration;
 
-use nsh_base::input;
 use nsh_base::text_view::{CodeBlock, MarkdownOptions, TextViewLinks, text_view};
+use nsh_base::{HandleEdge, ResizeHandleState, input, resize_handle};
 use nsh_core::element::ImageSrc;
 use nsh_core::prelude::*;
 use pask_cli::{Channel, Image, LoginState};
@@ -29,12 +28,18 @@ fn pal() -> Palette {
 }
 
 /// Sidebar width in points.
-const SIDEBAR_W: f32 = 248.0;
+pub(crate) const SIDEBAR_W: f32 = 248.0;
+const SIDEBAR_MIN_W: f32 = 184.0;
+const SIDEBAR_MAX_W: f32 = 480.0;
+const WORKSPACE_MIN_W: f32 = 440.0;
 /// Below this window width the sidebar hides itself so the answer cards keep room.
 const SIDEBAR_MIN_WINDOW_W: f32 = 1080.0;
 const COLUMN_MIN_W: f32 = 240.0;
+const COLUMN_MAX_W: f32 = 960.0;
 const COLUMN_GAP: f32 = 12.0;
 const COLUMN_SIDE_PADDING: f32 = 16.0;
+// Put each column handle in its trailing gap, outside the selectable answer.
+const COLUMN_HANDLE_INSET: f32 = -7.0;
 
 const PANEL_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><rect x="3" y="4" width="18" height="16" rx="3"/><path d="M9 4v16"/></svg>"#;
 const SEND_ICON: &str = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M12 19V5m-6 6 6-6 6 6"/></svg>"#;
@@ -109,12 +114,16 @@ pub struct DesktopAppProps {
     pub show_login_panel: Signal<bool>,
     pub show_history_panel: Signal<bool>,
     pub sidebar_preference: Signal<Option<bool>>,
+    pub sidebar_width: Signal<f32>,
+    pub channel_widths: Signal<HashMap<Channel, f32>>,
     pub input_text: Signal<String>,
     pub attachments: Signal<Vec<Image>>,
-    pub history: Signal<Vec<String>>,
+    pub(crate) conversations: Signal<Vec<crate::conversations::Conversation>>,
+    pub(crate) active_chat: Signal<Option<usize>>,
+    pub(crate) open_chat: Rc<dyn Fn(usize)>,
     pub answering: Signal<bool>,
     pub notice: Signal<Option<String>>,
-    pub copied_channel: Signal<Option<Channel>>,
+    pub copied_turn: Signal<Option<(Channel, usize)>>,
     pub logging_in_channel: Signal<Option<Channel>>,
     pub columns: Signal<HashMap<Channel, ChannelColumn>>,
     pub backend_stored: Stored<BackendHandle>,
@@ -312,6 +321,89 @@ fn wrapping_code_block(code: CodeBlock) -> impl IntoElement {
         )
 }
 
+fn sidebar_max_width(viewport: f32) -> f32 {
+    if viewport <= 0.0 {
+        SIDEBAR_MAX_W
+    } else {
+        (viewport - WORKSPACE_MIN_W).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W)
+    }
+}
+
+/// A preferred width is fixed; columns not yet dragged share the remaining room.
+/// A multi-column row may overflow, but a lone column always fills the workspace.
+fn answer_widths(
+    channels: &[Channel],
+    preferred: &HashMap<Channel, f32>,
+    workspace: f32,
+) -> HashMap<Channel, f32> {
+    let available = workspace
+        - 2.0 * COLUMN_SIDE_PADDING
+        - channels.len().saturating_sub(1) as f32 * COLUMN_GAP;
+    if let [ch] = channels {
+        return HashMap::from([(*ch, available.max(COLUMN_MIN_W))]);
+    }
+    let fixed: f32 = channels.iter().filter_map(|ch| preferred.get(ch)).sum();
+    let flexible = channels
+        .iter()
+        .filter(|ch| !preferred.contains_key(ch))
+        .count();
+    let share = ((available - fixed) / flexible.max(1) as f32).max(COLUMN_MIN_W);
+    channels
+        .iter()
+        .map(|ch| (*ch, preferred.get(ch).copied().unwrap_or(share)))
+        .collect()
+}
+
+fn width_handle(
+    label: impl Into<SharedString>,
+    inset: f32,
+    width: impl Fn() -> f32 + 'static,
+    set_width: impl Fn(f32) + Copy + 'static,
+) -> impl IntoElement {
+    let start = stored(0.0);
+    let state = signal(ResizeHandleState::Idle);
+    let resize = move |offset: &Points| set_width(start.get() + offset.0);
+    view()
+        .absolute()
+        .top(px(0.0))
+        .bottom(px(0.0))
+        .right(px(inset))
+        .w(px(5.0))
+        .child(
+            resize_handle()
+                .edge(HandleEdge::Trailing)
+                .accessibility_label(Some(label.into()))
+                .on_state_change(move |s: &ResizeHandleState| state.set(*s))
+                .on_drag_start(move || {
+                    start.replace(untracked(&width));
+                })
+                .on_drag_move(resize)
+                .on_drag_end(move |offset: &Points| {
+                    if offset.0 != 0.0 {
+                        resize(offset);
+                    }
+                })
+                .child(
+                    view()
+                        .absolute()
+                        .right(px(1.0))
+                        .top(relative(0.5))
+                        .translate_y(relative(-0.5))
+                        .w(px(2.0))
+                        .h(px(28.0))
+                        .rounded(px(1.0))
+                        .pointer_events(PointerEvents::None)
+                        .bg(move || {
+                            if state.get() == ResizeHandleState::Idle {
+                                pal().border_strong
+                            } else {
+                                pal().accent
+                            }
+                        }),
+                ),
+        )
+}
+
 pub fn render_desktop_app(p: DesktopAppProps) -> impl IntoElement {
     let DesktopAppProps {
         selected_channels,
@@ -321,12 +413,16 @@ pub fn render_desktop_app(p: DesktopAppProps) -> impl IntoElement {
         show_login_panel,
         show_history_panel,
         sidebar_preference,
+        sidebar_width,
+        channel_widths,
         input_text,
         attachments,
-        history,
+        conversations,
+        active_chat,
+        open_chat,
         answering,
         notice,
-        copied_channel,
+        copied_turn,
         logging_in_channel,
         columns,
         backend_stored,
@@ -354,6 +450,22 @@ pub fn render_desktop_app(p: DesktopAppProps) -> impl IntoElement {
             w <= 0.0 || w >= SIDEBAR_MIN_WINDOW_W
         })
     };
+    let sidebar_size = move || sidebar_width.get().min(sidebar_max_width(window().width.0));
+    let workspace_width = move || {
+        window().width.0
+            - if sidebar_visible() {
+                sidebar_size()
+            } else {
+                0.0
+            }
+    };
+    let widths = computed(move || {
+        let workspace = workspace_width();
+        visible_channels.with(|channels| {
+            channel_widths.with(|preferred| answer_widths(channels, preferred, workspace))
+        })
+    });
+
     let input_ref = element_ref();
     let reset_chat = move || {
         do_reset();
@@ -369,11 +481,19 @@ pub fn render_desktop_app(p: DesktopAppProps) -> impl IntoElement {
 
     // ---------- Sidebar ----------
     let reset_sidebar = reset_chat.clone();
+    let open_chat = stored(open_chat);
+    let history = computed(move || {
+        conversations.with(|list| {
+            list.iter()
+                .map(|chat| (chat.id, chat.label()))
+                .collect::<Vec<_>>()
+        })
+    });
     let sidebar = move || {
         let reset_sidebar = reset_sidebar.clone();
         view()
             .test_id("desktop-sidebar")
-            .w(px(SIDEBAR_W))
+            .w(move || px(sidebar_size()))
             .flex_shrink_0()
             .h_full()
             .flex_col()
@@ -480,15 +600,8 @@ pub fn render_desktop_app(p: DesktopAppProps) -> impl IntoElement {
                     ))
                     .child(scroll().flex_1().min_h(px(0.0)).child(
                         view().flex_col().gap(px(2.0)).child(each(
-                            move || {
-                                history
-                                    .get()
-                                    .into_iter()
-                                    .enumerate()
-                                    .rev()
-                                    .collect::<Vec<_>>()
-                            },
-                            |(index, _)| *index,
+                            move || history.get(),
+                            |(id, _)| *id,
                             move |entry, _| {
                                 let question = move || entry.get().1;
                                 view()
@@ -498,10 +611,17 @@ pub fn render_desktop_app(p: DesktopAppProps) -> impl IntoElement {
                                     .px(px(8.0))
                                     .py(px(6.0))
                                     .rounded(px(8.0))
+                                    .bg(move || {
+                                        if active_chat.get() == Some(entry.get().0) {
+                                            pal().surface_recessed
+                                        } else {
+                                            pal().surface_subtle
+                                        }
+                                    })
                                     .hover(|s| s.bg(pal().surface_recessed))
                                     .cursor_pointer()
                                     .on_press(move || {
-                                        input_text.set(question());
+                                        open_chat.with(|open| open(entry.get().0));
                                         input_ref.focus();
                                     })
                                     .child(
@@ -575,6 +695,15 @@ pub fn render_desktop_app(p: DesktopAppProps) -> impl IntoElement {
                             ),
                     ),
             )
+            .child(width_handle(
+                "调整侧栏宽度",
+                0.0,
+                sidebar_size,
+                move |width| {
+                    sidebar_width
+                        .set(width.clamp(SIDEBAR_MIN_W, sidebar_max_width(window().width.0)));
+                },
+            ))
     };
 
     // ---------- Top bar ----------
@@ -805,9 +934,16 @@ pub fn render_desktop_app(p: DesktopAppProps) -> impl IntoElement {
                                                     .hover(|s| s.opacity(0.85))
                                                     .cursor_pointer()
                                                     .on_press(move || {
-                                                        backend_stored.with(|b| {
-                                                            b.send(BackendCmd::Logout(ch))
-                                                        });
+                                                        if answering.get() {
+                                                            notice.set(Some(
+                                                                "请先停止当前回答，再退出登录。"
+                                                                    .into(),
+                                                            ));
+                                                        } else {
+                                                            backend_stored.with(|b| {
+                                                                b.send(BackendCmd::Logout(ch))
+                                                            });
+                                                        }
                                                     })
                                                     .child(
                                                         text("Logout")
@@ -849,7 +985,7 @@ pub fn render_desktop_app(p: DesktopAppProps) -> impl IntoElement {
                             .items_center()
                             .justify_between()
                             .child(
-                                text("Recent Questions (click to reuse)")
+                                text("Conversations")
                                     .text_size(px(13.0))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(move || pal().text_primary),
@@ -863,23 +999,17 @@ pub fn render_desktop_app(p: DesktopAppProps) -> impl IntoElement {
                     .child(when(
                         move || history.get().is_empty(),
                         move || {
-                            text("No questions asked yet in this session.")
+                            text("No conversations yet.")
                                 .text_size(px(12.5))
                                 .text_color(move || pal().text_muted)
                         },
                     ))
                     .child(view().flex_row().flex_wrap().gap(px(8.0)).child(each(
-                        move || {
-                            history
-                                .get()
-                                .into_iter()
-                                .enumerate()
-                                .rev()
-                                .collect::<Vec<_>>()
-                        },
-                        |(index, _)| *index,
+                        move || history.get(),
+                        |(id, _)| *id,
                         move |entry, _| {
                             view()
+                                .test_id("desktop-history-item")
                                 .px(px(11.0))
                                 .py(px(6.0))
                                 .rounded(px(8.0))
@@ -889,8 +1019,7 @@ pub fn render_desktop_app(p: DesktopAppProps) -> impl IntoElement {
                                 .hover(|s| s.opacity(0.85))
                                 .cursor_pointer()
                                 .on_press(move || {
-                                    input_text.set(entry.get().1);
-                                    show_history_panel.set(false);
+                                    open_chat.with(|open| open(entry.get().0));
                                     input_ref.focus();
                                 })
                                 .child(
@@ -1027,12 +1156,12 @@ pub fn render_desktop_app(p: DesktopAppProps) -> impl IntoElement {
             .child(
                 view()
                     .w(move || {
-                        let sidebar_width = if sidebar_visible() { SIDEBAR_W } else { 0.0 };
-                        let count = visible_channels.get().len();
-                        let min_width = count as f32 * COLUMN_MIN_W
-                            + count.saturating_sub(1) as f32 * COLUMN_GAP
-                            + 2.0 * COLUMN_SIDE_PADDING;
-                        px((window().width.0 - sidebar_width).max(min_width))
+                        let content_width = widths.with(|widths| {
+                            widths.values().sum::<f32>()
+                                + widths.len().saturating_sub(1) as f32 * COLUMN_GAP
+                                + 2.0 * COLUMN_SIDE_PADDING
+                        });
+                        px(workspace_width().max(content_width))
                     })
                     .h_full()
                     .flex_row()
@@ -1044,17 +1173,45 @@ pub fn render_desktop_app(p: DesktopAppProps) -> impl IntoElement {
                         visible_channels,
                         |ch| *ch,
                         move |ch_sig, _| {
-                            channel_card(
-                                ch_sig.get(),
-                                columns,
-                                focused_channel,
-                                solo_mode,
-                                copied_channel,
-                                input_text,
-                                answering,
-                                backend_stored,
-                                retry_submit.clone(),
-                            )
+                            let ch = ch_sig.get();
+                            let width = move || {
+                                widths
+                                    .with(|widths| widths.get(&ch).copied().unwrap_or(COLUMN_MIN_W))
+                            };
+                            view()
+                                .test_id("desktop-answer-column")
+                                .w(move || px(width()))
+                                .min_h(px(0.0))
+                                .flex_shrink_0()
+                                .flex_col()
+                                .child(channel_card(
+                                    ch,
+                                    columns,
+                                    focused_channel,
+                                    solo_mode,
+                                    copied_turn,
+                                    input_text,
+                                    answering,
+                                    backend_stored,
+                                    retry_submit.clone(),
+                                ))
+                                .child(when(
+                                    move || visible_channels.with(|chs| chs.len() > 1),
+                                    move || {
+                                        width_handle(
+                                            format!("调整{}列宽", ch.label()),
+                                            COLUMN_HANDLE_INSET,
+                                            width,
+                                            move |size| {
+                                                let max = workspace_width().max(COLUMN_MAX_W);
+                                                channel_widths.update(|widths| {
+                                                    widths
+                                                        .insert(ch, size.clamp(COLUMN_MIN_W, max));
+                                                });
+                                            },
+                                        )
+                                    },
+                                ))
                         },
                     )),
             )
@@ -1350,11 +1507,14 @@ fn sidebar_nav_item(
 }
 
 fn action_chip(
+    id: &'static str,
     label: impl Fn() -> String + 'static,
     tone: impl Fn() -> bool + Copy + 'static,
     on_click: impl Fn() + 'static,
 ) -> impl IntoElement {
     view()
+        .test_id(id)
+        .role(AccessibilityRole::Button)
         .px(px(8.0))
         .py(px(3.5))
         .rounded(px(7.0))
@@ -1382,7 +1542,7 @@ fn channel_card(
     columns: Signal<HashMap<Channel, ChannelColumn>>,
     focused_channel: Signal<Channel>,
     solo_mode: Signal<bool>,
-    copied_channel: Signal<Option<Channel>>,
+    copied_turn: Signal<Option<(Channel, usize)>>,
     input_text: Signal<String>,
     answering: Signal<bool>,
     backend: Stored<BackendHandle>,
@@ -1390,12 +1550,10 @@ fn channel_card(
 ) -> impl IntoElement {
     let is_focused = move || focused_channel.get() == ch;
     let col_state = move || col_of(columns, ch);
-    let is_copied = move || copied_channel.get() == Some(ch);
 
     view()
-        .test_id("desktop-answer-column")
         .flex_1()
-        .min_w(px(COLUMN_MIN_W))
+        .min_w(px(0.0))
         .min_h(px(0.0))
         .flex_col()
         .rounded(px(14.0))
@@ -1526,195 +1684,249 @@ fn channel_card(
         )
         // Body
         .child(
-            scroll().flex_1().min_h(px(0.0)).child(
-                view()
-                    .flex_col()
-                    .gap(px(18.0))
-                    .px(px(16.0))
-                    .py(px(14.0))
-                    .child(each(
-                        move || col_state().turns,
-                        |t| t.id,
-                        move |turn_sig, _| {
-                            let is_streaming =
-                                move || col_state().status == ColumnStatus::Answering;
-                            view()
-                                .flex_col()
-                                .gap(px(10.0))
-                                // Question bubble, right aligned
-                                .child(
-                                    view().flex_row().justify_end().child(
-                                        view()
-                                            .flex_col()
-                                            .gap(px(6.0))
-                                            .max_w(relative(0.92))
-                                            .px(px(12.0))
-                                            .py(px(8.0))
-                                            .rounded(px(12.0))
-                                            .bg(move || pal().user_bubble)
-                                            .child(when(
-                                                move || !turn_sig.get().images.is_empty(),
-                                                move || {
-                                                    attach::sent_images(turn_sig.get().images, 72.0)
-                                                },
-                                            ))
-                                            .child(
-                                                text_view()
-                                                    .markdown(move || {
-                                                        Some(SharedString::from(question_markdown(
-                                                            &turn_sig.get().question,
-                                                        )))
-                                                    })
-                                                    .text_size(px(13.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(move || pal().text_primary),
-                                            ),
-                                    ),
-                                )
-                                // Answer
-                                .child(when(
-                                    move || {
-                                        !split_follow_up_prompts(&turn_sig.get().markdown)
-                                            .0
-                                            .is_empty()
-                                    },
-                                    move || {
-                                        text_view()
-                                            .render_code_block(|code: &CodeBlock| {
-                                                wrapping_code_block(code.clone())
-                                            })
-                                            .markdown(move || {
-                                                let (body, _) = split_follow_up_prompts(
-                                                    &turn_sig.get().markdown,
-                                                );
-                                                Some(SharedString::from(body))
-                                            })
-                                            .options(move || MarkdownOptions {
-                                                streaming: is_streaming(),
-                                                ..Default::default()
-                                            })
-                                            .selectable(true)
-                                            .links(TextViewLinks::Open)
-                                            .text_size(px(13.5))
-                                            .line_height(px(21.5))
-                                            .text_color(move || pal().text_primary)
-                                    },
-                                ))
-                                .child(when(
-                                    move || {
-                                        turn_sig.get().markdown.is_empty()
-                                            && turn_sig.get().error.is_none()
-                                            && is_streaming()
-                                    },
-                                    move || {
-                                        view()
-                                            .flex_row()
-                                            .items_center()
-                                            .gap(px(6.0))
-                                            .child(
-                                                view()
-                                                    .w(px(7.0))
-                                                    .h(px(7.0))
-                                                    .rounded(px(999.0))
-                                                    .bg(move || pal().accent),
-                                            )
-                                            .child(
-                                                text("Thinking…")
-                                                    .text_size(px(12.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(move || pal().accent_text),
-                                            )
-                                    },
-                                ))
-                                .child(when(
-                                    move || turn_sig.get().error.is_some(),
-                                    move || {
-                                        view()
-                                            .px(px(12.0))
-                                            .py(px(9.0))
-                                            .rounded(px(8.0))
-                                            .border_1()
-                                            .border_color(move || pal().danger_border)
-                                            .bg(move || pal().danger_soft)
-                                            .child(
-                                                text(move || {
-                                                    turn_sig.get().error.unwrap_or_default()
+            scroll()
+                .test_id("desktop-answer-scroll")
+                .flex_1()
+                .min_h(px(0.0))
+                .child(
+                    view()
+                        .flex_col()
+                        .gap(px(18.0))
+                        .px(px(16.0))
+                        .py(px(14.0))
+                        .child(each(
+                            move || col_state().turns,
+                            |t| t.id,
+                            move |turn_sig, _| {
+                                let is_streaming = move || {
+                                    let col = col_state();
+                                    col.status == ColumnStatus::Answering
+                                        && col
+                                            .turns
+                                            .last()
+                                            .is_some_and(|t| t.id == turn_sig.get().id)
+                                };
+                                view()
+                                    .flex_col()
+                                    .gap(px(10.0))
+                                    // Question bubble, right aligned
+                                    .child(
+                                        view().flex_row().justify_end().child(
+                                            view()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .max_w(relative(0.92))
+                                                .px(px(12.0))
+                                                .py(px(8.0))
+                                                .rounded(px(12.0))
+                                                .bg(move || pal().user_bubble)
+                                                .child(when(
+                                                    move || !turn_sig.get().images.is_empty(),
+                                                    move || {
+                                                        attach::sent_images(
+                                                            turn_sig.get().images,
+                                                            72.0,
+                                                        )
+                                                    },
+                                                ))
+                                                .child(
+                                                    text_view()
+                                                        .markdown(move || {
+                                                            Some(SharedString::from(
+                                                                question_markdown(
+                                                                    &turn_sig.get().question,
+                                                                ),
+                                                            ))
+                                                        })
+                                                        .text_size(px(13.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || pal().text_primary),
+                                                ),
+                                        ),
+                                    )
+                                    // Answer
+                                    .child(when(
+                                        move || {
+                                            !split_follow_up_prompts(&turn_sig.get().markdown)
+                                                .0
+                                                .is_empty()
+                                        },
+                                        move || {
+                                            text_view()
+                                                .render_code_block(|code: &CodeBlock| {
+                                                    wrapping_code_block(code.clone())
                                                 })
-                                                .text_size(px(12.5))
-                                                .text_color(move || pal().danger),
+                                                .markdown(move || {
+                                                    let (body, _) = split_follow_up_prompts(
+                                                        &turn_sig.get().markdown,
+                                                    );
+                                                    Some(SharedString::from(body))
+                                                })
+                                                .options(move || MarkdownOptions {
+                                                    streaming: is_streaming(),
+                                                    ..Default::default()
+                                                })
+                                                .selectable(true)
+                                                .links(TextViewLinks::Open)
+                                                .text_size(px(13.5))
+                                                .line_height(px(21.5))
+                                                .text_color(move || pal().text_primary)
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            turn_sig.get().markdown.is_empty()
+                                                && turn_sig.get().error.is_none()
+                                                && is_streaming()
+                                        },
+                                        move || {
+                                            view()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .child(
+                                                    view()
+                                                        .w(px(7.0))
+                                                        .h(px(7.0))
+                                                        .rounded(px(999.0))
+                                                        .bg(move || pal().accent),
+                                                )
+                                                .child(
+                                                    text("Thinking…")
+                                                        .text_size(px(12.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(move || pal().accent_text),
+                                                )
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || turn_sig.get().error.is_some(),
+                                        move || {
+                                            view()
+                                                .px(px(12.0))
+                                                .py(px(9.0))
+                                                .rounded(px(8.0))
+                                                .border_1()
+                                                .border_color(move || pal().danger_border)
+                                                .bg(move || pal().danger_soft)
+                                                .child(
+                                                    text(move || {
+                                                        turn_sig.get().error.unwrap_or_default()
+                                                    })
+                                                    .text_size(px(12.5))
+                                                    .text_color(move || pal().danger),
+                                                )
+                                        },
+                                    ))
+                                    .child(when(
+                                        move || {
+                                            !is_streaming()
+                                                && !split_follow_up_prompts(
+                                                    &turn_sig.get().markdown,
+                                                )
+                                                .0
+                                                .trim()
+                                                .is_empty()
+                                        },
+                                        move || {
+                                            let key = (ch, turn_sig.get().id);
+                                            let is_copied = move || copied_turn.get() == Some(key);
+                                            action_chip(
+                                                "desktop-answer-copy",
+                                                move || {
+                                                    if is_copied() {
+                                                        "✓ Copied".into()
+                                                    } else {
+                                                        "Copy".into()
+                                                    }
+                                                },
+                                                is_copied,
+                                                move || {
+                                                    let text = split_follow_up_prompts(
+                                                        &turn_sig.get().markdown,
+                                                    )
+                                                    .0;
+                                                    crate::copy_answer(text, key, copied_turn);
+                                                },
                                             )
-                                    },
-                                ))
-                                // Follow-ups
-                                .child(when(
-                                    move || {
-                                        let t = turn_sig.get();
-                                        !merge_related(
-                                            &t.related,
-                                            split_follow_up_prompts(&t.markdown).1,
-                                        )
-                                        .is_empty()
-                                    },
-                                    move || {
-                                        view()
-                                            .flex_col()
-                                            .gap(px(6.0))
-                                            .pt(px(4.0))
-                                            .child(
-                                                text("相关问题")
-                                                    .text_size(px(11.0))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(move || pal().text_muted),
+                                        },
+                                    ))
+                                    // Follow-ups
+                                    .child(when(
+                                        move || {
+                                            let t = turn_sig.get();
+                                            !merge_related(
+                                                &t.related,
+                                                split_follow_up_prompts(&t.markdown).1,
                                             )
-                                            .child(
-                                                view().flex_col().items_start().gap(px(6.0)).child(
-                                                    each(
-                                                        move || {
-                                                            let t = turn_sig.get();
-                                                            merge_related(
-                                                                &t.related,
-                                                                split_follow_up_prompts(
-                                                                    &t.markdown,
+                                            .is_empty()
+                                        },
+                                        move || {
+                                            view()
+                                                .flex_col()
+                                                .gap(px(6.0))
+                                                .pt(px(4.0))
+                                                .child(
+                                                    text("相关问题")
+                                                        .text_size(px(11.0))
+                                                        .font_weight(FontWeight::SEMIBOLD)
+                                                        .text_color(move || pal().text_muted),
+                                                )
+                                                .child(
+                                                    view()
+                                                        .flex_col()
+                                                        .items_start()
+                                                        .gap(px(6.0))
+                                                        .child(each(
+                                                            move || {
+                                                                let t = turn_sig.get();
+                                                                merge_related(
+                                                                    &t.related,
+                                                                    split_follow_up_prompts(
+                                                                        &t.markdown,
+                                                                    )
+                                                                    .1,
                                                                 )
-                                                                .1,
-                                                            )
-                                                        },
-                                                        |s| s.clone(),
-                                                        move |prompt_sig, _| {
-                                                            view()
-                                                                .flex_row()
-                                                                .items_center()
-                                                                .gap(px(6.0))
-                                                                .px(px(10.0))
-                                                                .py(px(5.0))
-                                                                .rounded(px(9.0))
-                                                                .border_1()
-                                                                .border_color(move || pal().border)
-                                                                .bg(move || pal().surface)
-                                                                .hover(|s| {
-                                                                    s.bg(pal().surface_subtle)
-                                                                })
-                                                                .cursor_pointer()
-                                                                .on_press(move || {
-                                                                    input_text
-                                                                        .set(prompt_sig.get());
-                                                                })
-                                                                .child(
-                                                                    text(move || prompt_sig.get())
+                                                            },
+                                                            |s| s.clone(),
+                                                            move |prompt_sig, _| {
+                                                                view()
+                                                                    .flex_row()
+                                                                    .items_center()
+                                                                    .gap(px(6.0))
+                                                                    .px(px(10.0))
+                                                                    .py(px(5.0))
+                                                                    .rounded(px(9.0))
+                                                                    .border_1()
+                                                                    .border_color(move || {
+                                                                        pal().border
+                                                                    })
+                                                                    .bg(move || pal().surface)
+                                                                    .hover(|s| {
+                                                                        s.bg(pal().surface_subtle)
+                                                                    })
+                                                                    .cursor_pointer()
+                                                                    .on_press(move || {
+                                                                        input_text
+                                                                            .set(prompt_sig.get());
+                                                                    })
+                                                                    .child(
+                                                                        text(move || {
+                                                                            prompt_sig.get()
+                                                                        })
                                                                         .text_size(px(12.0))
                                                                         .text_color(move || {
                                                                             pal().text_secondary
                                                                         }),
-                                                                )
-                                                        },
-                                                    ),
-                                                ),
-                                            )
-                                    },
-                                ))
-                        },
-                    )),
-            ),
+                                                                    )
+                                                            },
+                                                        )),
+                                                )
+                                        },
+                                    ))
+                            },
+                        )),
+                ),
         )
         // Unified action bar
         .child(when(
@@ -1729,36 +1941,8 @@ fn channel_card(
                     .py(px(5.0))
                     .border_t_1()
                     .border_color(move || pal().border_subtle)
-                    .child(when(
-                        move || col_state().latest_markdown().is_some(),
-                        move || {
-                            action_chip(
-                                move || {
-                                    if is_copied() {
-                                        "✓ Copied".to_string()
-                                    } else {
-                                        "Copy".to_string()
-                                    }
-                                },
-                                is_copied,
-                                move || {
-                                    if let Some(md) = col_state().latest_markdown() {
-                                        let text = split_follow_up_prompts(md).0;
-                                        spawn(async move {
-                                            let _ = set_clipboard_text(&text).await;
-                                        });
-                                        copied_channel.set(Some(ch));
-                                        set_timeout(Duration::from_millis(1500), move || {
-                                            if copied_channel.get() == Some(ch) {
-                                                copied_channel.set(None);
-                                            }
-                                        });
-                                    }
-                                },
-                            )
-                        },
-                    ))
                     .child(action_chip(
+                        "desktop-answer-retry",
                         move || "Retry".to_string(),
                         move || false,
                         move || {

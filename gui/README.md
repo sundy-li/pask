@@ -6,14 +6,16 @@ Cross-platform native desktop GUI for `pask` built with [Native Shell (NSH)](htt
 
 - **Multi-channel selection**: toggle any combination of `元宝`, `秘塔`, `智谱`, `Kimi`, `Kagi`, `ChatGPT`, `Gemini`, and `豆包` from the sidebar, or above the composer when the sidebar is hidden, with live login status dots.
 - **Side-by-side streaming layout**: matches the `pask` TUI — one column per selected channel, focus highlight, live `first Xs · total Ys` timing badges, tinted question bands, and streaming Markdown rendering (headings, bold/italic, syntax-highlighted code blocks, lists, tables, clickable links, selectable text).
-- **Desktop sidebar**: use the panel button to open or hide it. It starts hidden in narrower windows. **New Chat** clears the current conversation; recent questions from this session stay in the sidebar. Clicking one puts its text in the composer without sending it. This list does not restore saved conversations.
-- **Desktop composer**: type in the top row; the bottom row holds the image picker, keyboard hints, active channel count, and the round send/stop button. Use Enter to send and Shift+Enter for a new line. When the window is too narrow for every answer column, scroll the answer area horizontally.
+- **History** lists conversations, not individual questions. **New Chat** starts a blank multi-turn conversation without deleting the previous one. Open a History entry to read its turns and continue on each channel's saved conversation ID (and parent message ID when required). Pask does not resend old prompts. A channel without a saved ID starts fresh on the next question. The desktop sidebar starts hidden in narrower windows; use the panel button to open it. On mobile, History is in the drawer and Settings.
+- History is stored locally (in the app's storage or the browser's `localStorage`). It contains questions, answers and channel conversation IDs, but no saved login cookies or image attachments. Providers may expire a conversation or require you to sign in again before you can continue it.
+- **Resize desktop panes**: drag the grip on the right edge of the sidebar or any answer column in comparison mode. Widths are kept for the current run, even if you hide the sidebar or switch to Solo and back. Unadjusted columns share the remaining space; scroll horizontally when the columns no longer fit.
+- **Desktop composer**: type in the top row; the bottom row holds the image picker, keyboard hints, active channel count, and the round send/stop button. Use Enter to send and Shift+Enter for a new line.
 - **Multi-turn & TUI interactions**:
   - Follow-up questions continue each channel's conversation.
   - **Solo / All** (`Ctrl+O`, the top bar toggle, or a column's `Solo` button) focuses a single channel full-width.
   - **Tab / Shift+Tab** switches column focus; **↑ / ↓** browses question history.
-  - **Copy** copies a column's latest Markdown answer; **New Chat** (`/new`) resets all conversations; **Stop** (`Esc`) cancels in-flight answers.
-  - **Logins** drawer displays per-channel login state and triggers `pask login <channel>` / logout directly from the GUI.
+  - Each answer has its own **Copy** button for its Markdown. **New Chat** (`/new`) starts another conversation; **Stop** (`Esc`) cancels in-flight answers. Stop the current turn before switching conversations.
+  - **Logins** shows each channel's login state. **Logout** removes the saved login; it does not edit `config.toml` or sign you out of the browser. If `[metaso] cookie` is configured, 秘塔 stays logged in and the GUI explains why.
   - **Theme** cycles System / Light / Dark appearance.
 - **Images**: the picture button in the composer (desktop and mobile) opens the system's photo picker; up to 4 images (scaled to 1600 px on the long side) wait as thumbnails above the input, each with × to remove it, and go with the next question. Only 豆包 takes them; other channels answer that question with “暂不支持图片”. The web build has no image button.
 
@@ -122,8 +124,10 @@ Answers stream incrementally on the web too: the page sends `POST /api/ask/strea
 and reads the `text/event-stream` response with `fetch` + `ReadableStream`, so each
 delta shows up in its column as the channel produces it, as on the desktop. Every SSE
 `data:` line carries the same JSON event as one line of the NDJSON `POST /api/ask`
-response (`delta`, `done`, `stopped`, `turn_done`), which stays available for
-clients that want the whole turn at once. Stop, Reset or closing the tab aborts the
-request (`AbortController`); the server notices the closed connection and drops the
-in-flight channel tasks. A `pask-web` from before `/api/ask/stream` still works: the
-page falls back to `/api/ask`.
+response (`delta`, `done`, `stopped`, `conversation_state`, `turn_done`). The GUI
+sends a `conversation_state` object with each question (`{}` for a new chat), and
+the server returns updated channel mappings in a `conversation_state` event.
+Callers that omit the object retain the legacy server-side conversation. **Stop**
+or closing the tab aborts the request; the server notices the closed connection
+and drops the in-flight channel tasks. Use a web build and `pask-web` from the
+same version.

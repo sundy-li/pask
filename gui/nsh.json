@@ -1,8 +1,8 @@
 {
   "name": "Pask",
   "id": "dev.sundy.pask",
-  "version": "0.2.0",
-  "build": 2,
+  "version": "0.3.0",
+  "build": 3,
   "appearance": "system",
   "rust": ".",
   "root": "App",

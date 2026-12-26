@@ -46,10 +46,12 @@ pub struct MobileAppProps {
     pub show_history_panel: Signal<bool>,
     pub input_text: Signal<String>,
     pub attachments: Signal<Vec<pask_cli::Image>>,
-    pub history: Signal<Vec<String>>,
+    pub(crate) conversations: Signal<Vec<crate::conversations::Conversation>>,
+    pub(crate) active_chat: Signal<Option<usize>>,
+    pub(crate) open_chat: Rc<dyn Fn(usize)>,
     pub answering: Signal<bool>,
     pub notice: Signal<Option<String>>,
-    pub copied_channel: Signal<Option<Channel>>,
+    pub copied_turn: Signal<Option<(Channel, usize)>>,
     pub logging_in_channel: Signal<Option<Channel>>,
     pub columns: Signal<HashMap<Channel, ChannelColumn>>,
     pub backend_stored: Stored<BackendHandle>,
@@ -69,10 +71,13 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
     let show_drawer = p.show_history_panel;
     let input_text = p.input_text;
     let attachments = p.attachments;
-    let history = p.history;
+    let active_chat = p.active_chat;
+    let open_chat = stored(p.open_chat);
+    let conversations = p.conversations;
+    let history = computed(move || conversations.with(|list| list.iter().map(|chat| (chat.id, chat.label())).collect::<Vec<_>>()));
     let answering = p.answering;
     let notice = p.notice;
-    let copied_channel = p.copied_channel;
+    let copied_turn = p.copied_turn;
     let logging_in_channel = p.logging_in_channel;
     let columns = p.columns;
     let backend_stored = p.backend_stored;
@@ -469,15 +474,9 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                                         .overflow_hidden()
                                                         .child(each(
                                                             move || {
-                                                                history
-                                                                    .get()
-                                                                    .into_iter()
-                                                                    .rev()
-                                                                    .take(8)
-                                                                    .enumerate()
-                                                                    .collect::<Vec<_>>()
+                                                                history.get().into_iter().take(8).collect::<Vec<_>>()
                                                             },
-                                                            |(idx, _)| *idx,
+                                                            |(id, _)| *id,
                                                             move |item, _| {
                                                                 view()
                                                                     .test_id("mobile-history-item")
@@ -487,8 +486,8 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                                                     .border_color(move || pal().border_subtle)
                                                                     .cursor_pointer()
                                                                     .on_press(move || {
-                                                                        input_text.set(item.get().1);
-                                                                        show_settings.set(false);
+                                                                        open_chat.with(|open| open(item.get().0));
+                                                                        if !answering.get() { show_settings.set(false); }
                                                                     })
                                                                     .child(
                                                                         text(move || item.get().1)
@@ -594,8 +593,12 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                                                 .bg(move || pal().surface_recessed)
                                                                 .cursor_pointer()
                                                                 .on_press(move || {
-                                                                    backend_stored
-                                                                        .with(|b| b.send(BackendCmd::Logout(ch)));
+                                                                    show_settings.set(false);
+                                                                    if answering.get() {
+                                                                        notice.set(Some("请先停止当前回答，再退出登录。".into()));
+                                                                    } else {
+                                                                        backend_stored.with(|b| b.send(BackendCmd::Logout(ch)));
+                                                                    }
                                                                 })
                                                                 .child(
                                                                     text("退出")
@@ -649,7 +652,7 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                         mobile_compare_view(
                             selected_channels,
                             columns,
-                            copied_channel,
+                            copied_turn,
                             focused_channel,
                             active_tab,
                             submit_for_btn.clone(),
@@ -673,7 +676,7 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                             active_tab,
                             selected_channels,
                             columns,
-                            copied_channel,
+                            copied_turn,
                             input_text,
                             submit_for_btn.clone(),
                         )
@@ -989,7 +992,6 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
         .child(when(
             move || show_drawer.get() && webview_login_channel.get().is_none(),
             {
-                let submit_for_btn = submit_for_btn.clone();
                 let do_reset_composer = do_reset_composer.clone();
                 move || {
                 overlay()
@@ -1115,24 +1117,16 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                                         },
                                                     ))
                                                     .child(each(
-                                                        move || {
-                                                            let mut items = history.get();
-                                                            items.reverse();
-                                                            items
-                                                        },
-                                                        |q| q.clone(),
-                                                        {
-                                                        let submit_for_btn = submit_for_btn.clone();
-                                                        move |q_sig: ReadSignal<String>, _| {
-                                                            let submit = submit_for_btn.clone();
+                                                        move || history.get(),
+                                                        |(id, _)| *id,
+                                                        move |chat, _| {
                                                             view()
                                                                 .test_id("mobile-history-item")
                                                                 .px(px(12.0))
                                                                 .py(px(10.0))
                                                                 .rounded(px(12.0))
                                                                 .bg(move || {
-                                                                    let latest = history.get().last().cloned();
-                                                                    if latest.as_deref() == Some(q_sig.get().as_str()) {
+                                                                    if active_chat.get() == Some(chat.get().0) {
                                                                         pal().surface_recessed
                                                                     } else {
                                                                         pal().canvas
@@ -1140,20 +1134,13 @@ pub fn render_mobile_app(p: MobileAppProps) -> impl IntoElement {
                                                                 })
                                                                 .cursor_pointer()
                                                                 .on_press(move || {
-                                                                    let q = q_sig.get();
-                                                                    show_drawer.set(false);
-                                                                    if answering.get() {
-                                                                        input_text.set(q);
-                                                                    } else {
-                                                                        submit(q);
-                                                                    }
+                                                                    open_chat.with(|open| open(chat.get().0));
                                                                 })
                                                                 .child(
-                                                                    text(move || q_sig.get())
+                                                                    text(move || chat.get().1)
                                                                         .text_size(px(14.5))
                                                                         .text_color(move || pal().text_primary),
                                                                 )
-                                                        }
                                                         },
                                                     )),
                                             ),
@@ -1373,7 +1360,7 @@ fn mobile_single_channel_view(
     active_tab: Signal<MobileTab>,
     selected_channels: Signal<Vec<Channel>>,
     columns: Signal<HashMap<Channel, ChannelColumn>>,
-    copied_channel: Signal<Option<Channel>>,
+    copied_turn: Signal<Option<(Channel, usize)>>,
     input_text: Signal<String>,
     retry_submit: Rc<dyn Fn(String)>,
 ) -> impl IntoElement {
@@ -1405,7 +1392,10 @@ fn mobile_single_channel_view(
                 move || col_state().turns,
                 |t| t.id,
                 move |turn_sig, _| {
-                    let is_streaming = move || col_state().status == ColumnStatus::Answering;
+                    let is_streaming = move || {
+                        let col = col_state();
+                        col.status == ColumnStatus::Answering && col.turns.last().is_some_and(|t| t.id == turn_sig.get().id)
+                    };
                                                             view()
                         .flex_col()
                         .gap(px(6.0))
@@ -1591,18 +1581,8 @@ fn mobile_single_channel_view(
                                                         let (body, _) = split_follow_up_prompts(&raw);
                                                         body.trim().to_string()
                                                     },
-                                                    move || copied_channel.get() == Some(current_ch()),
-                                                    move || {
-                                                        copied_channel.set(Some(current_ch()));
-                                                        set_timeout(
-                                                            Duration::from_millis(1400),
-                                                            move || {
-                                                                if copied_channel.get() == Some(current_ch()) {
-                                                                    copied_channel.set(None);
-                                                                }
-                                                            },
-                                                        );
-                                                    },
+                                                    move || copied_turn.get() == Some((current_ch(), turn_sig.get().id)),
+                                                    move |text| crate::copy_answer(text, (current_ch(), turn_sig.get().id), copied_turn),
                                                     {
                                                         let retry = retry_submit.clone();
                                                         move || retry(turn_sig.get().question.clone())
@@ -1686,7 +1666,7 @@ fn mobile_single_channel_view(
 fn mobile_compare_view(
     selected_channels: Signal<Vec<Channel>>,
     columns: Signal<HashMap<Channel, ChannelColumn>>,
-    copied_channel: Signal<Option<Channel>>,
+    copied_turn: Signal<Option<(Channel, usize)>>,
     focused_channel: Signal<Channel>,
     active_tab: Signal<MobileTab>,
     retry_submit: Rc<dyn Fn(String)>,
@@ -1894,14 +1874,11 @@ fn mobile_compare_view(
                                         let (body, _) = split_follow_up_prompts(&raw);
                                         body.trim().to_string()
                                     },
-                                    move || copied_channel.get() == Some(ch),
-                                    move || {
-                                        copied_channel.set(Some(ch));
-                                        set_timeout(Duration::from_millis(1400), move || {
-                                            if copied_channel.get() == Some(ch) {
-                                                copied_channel.set(None);
-                                            }
-                                        });
+                                    move || col_st().turns.last().is_some_and(|t| copied_turn.get() == Some((ch, t.id))),
+                                    move |text| {
+                                        if let Some(turn) = col_st().turns.last() {
+                                            crate::copy_answer(text, (ch, turn.id), copied_turn);
+                                        }
                                     },
                                     {
                                         let retry = retry_submit.clone();
@@ -2392,7 +2369,7 @@ fn status_pill(col: impl Fn() -> ChannelColumn + Copy + 'static) -> impl IntoEle
 fn answer_actions(
     body: impl Fn() -> String + Copy + 'static,
     copied: impl Fn() -> bool + Copy + 'static,
-    mark_copied: impl Fn() + Copy + 'static,
+    copy: impl Fn(String) + 'static,
     retry: impl Fn() + 'static,
 ) -> impl IntoElement {
     view()
@@ -2414,10 +2391,7 @@ fn answer_actions(
                 .on_press(move || {
                     let text_to_copy = body();
                     if !text_to_copy.is_empty() {
-                        spawn(async move {
-                            let _ = set_clipboard_text(text_to_copy).await;
-                        });
-                        mark_copied();
+                        copy(text_to_copy);
                     }
                 })
                 .child(
