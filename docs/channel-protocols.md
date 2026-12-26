@@ -114,8 +114,8 @@ Captured from a guest session (December 2026), following [Gemini-API](https://gi
    - `2002`: conversation metadata (`conversation_id`, `bot_id`).
    - `2001`: message chunk (`message.content_type` `2001` / `2003` / `10000` / `2008` carry answer deltas in `content.text`; `2002` carries suggested follow-ups in `content.suggest`).
    - `2003`: end of stream.
-   - `2005`: stream error.
-   - `event: gateway-error` or a JSON error body with code `710012000` / `710012001` means the login expired; `710022002` / `710022004` means risk-control verification is required.
+   - `2005`: stream error. pask displays the business code and message when present. A `rate limited` message alone does not distinguish throttling from verification or session issues.
+   - `2005`, `event: gateway-error`, and JSON error bodies share error classification: `710012000` / `710012001` mean the login expired; `710022002` / `710022004` mean risk-control verification is required. On the completion request, HTTP `429` without a recognized auth or verification code means wait before retrying; HTTP `403` alone does not establish that the session expired.
 4. Multi-turn: send the returned `conversation_id` (and `bot_id`, if present) with `completion_option.need_create_conversation = false`. As of December 2026 the server answers every turn with `conversation_id: "0"` (in the `2002` event and in each chunk), even with a `bot_id`, so each question starts afresh and follow-ups do not see earlier turns. The web page now uses `POST /chat/completion` (a `content_block` message format, `SSE_ACK` with the conversation id), which answers pask's requests without the page's `a_bogus` signature with `710022004 rate limited`.
 5. Images (`--image`, the GUI's image button) go to ImageX first, as the page uploads them:
    - `POST /alice/resource/prepare_upload` (the query parameters above) with `{"tenant_id":"5","scene_id":"5","resource_type":2}` returns `data.service_id` and `data.upload_auth_token` = `{access_key, secret_key, session_token}`, a temporary key valid for an hour.

@@ -8,6 +8,7 @@
 use anyhow::{Context, Result, anyhow, bail};
 use futures_util::StreamExt;
 use hmac::{Hmac, Mac};
+use reqwest::StatusCode;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
@@ -113,10 +114,7 @@ impl Doubao {
         let status = resp.status();
         if !status.is_success() {
             let text = resp.text().await.unwrap_or_default();
-            if status.as_u16() == 401 || status.as_u16() == 403 {
-                bail!("the 豆包 login expired ({status}); {}", crate::login::hint(Channel::Doubao));
-            }
-            bail!("豆包 returned HTTP {status}: {}", text.chars().take(200).collect::<String>());
+            return Err(http_error(status, &text));
         }
 
         let mut stream = resp.bytes_stream();
@@ -487,6 +485,9 @@ impl Turn {
 
     fn handle_event(&mut self, v: &Value, on_delta: &mut dyn FnMut(&str)) -> Result<()> {
         let event_type = v["event_type"].as_i64().unwrap_or(0);
+        if event_type == 0 {
+            return check_error_code(v);
+        }
         let event_data = parse_nested_json(&v["event_data"]);
 
         if let Some(cid) = extract_id(&[&event_data["conversation_id"], &v["conversation_id"], &event_data["conversation_info"]["conversation_id"]]) {
@@ -503,12 +504,12 @@ impl Turn {
                 Ok(())
             }
             2005 => {
-                let msg = event_data["message"]
-                    .as_str()
-                    .or_else(|| event_data["msg"].as_str())
-                    .or_else(|| v["event_data"].as_str())
-                    .unwrap_or("stream error");
-                bail!("豆包 error: {msg}");
+                let code = error_code(&event_data).or_else(|| error_code(v));
+                let msg = error_message(&event_data)
+                    .or_else(|| error_message(v))
+                    .or_else(|| event_data.as_str())
+                    .or_else(|| v["event_data"].as_str().filter(|_| event_data.is_null()));
+                Err(response_error(code, msg, None))
             }
             2001 => {
                 let msg = parse_nested_json(&event_data["message"]);
@@ -581,36 +582,88 @@ fn parse_nested_json(v: &Value) -> Value {
     }
 }
 
+fn error_code(v: &Value) -> Option<i64> {
+    [&v["code"], &v["error_code"]]
+        .into_iter()
+        .filter_map(|v| v.as_i64().or_else(|| v.as_str()?.parse().ok()))
+        .find(|&code| code != 0)
+}
+
+fn error_message(v: &Value) -> Option<&str> {
+    [&v["msg"], &v["message"]]
+        .into_iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .find(|msg| !msg.is_empty())
+}
+
 fn check_json_error(raw: &str) -> Result<()> {
-    let Ok(v) = serde_json::from_str::<Value>(raw) else {
-        return Ok(());
-    };
-    let Some(code) = v["code"].as_i64() else {
-        return Ok(());
-    };
-    if code == 0 {
-        return Ok(());
+    match serde_json::from_str::<Value>(raw) {
+        Ok(v) => check_error_code(&v),
+        Err(_) => Ok(()),
     }
-    let msg = v["msg"].as_str().or_else(|| v["message"].as_str()).unwrap_or(raw);
-    if AUTH_EXPIRED_CODES.contains(&code) {
-        bail!("the 豆包 login expired ({code}: {msg}); {}", crate::login::hint(Channel::Doubao));
+}
+
+fn check_error_code(v: &Value) -> Result<()> {
+    match error_code(v) {
+        Some(code) => Err(response_error(Some(code), error_message(v), None)),
+        None => Ok(()),
     }
-    if RISK_CONTROL_CODES.contains(&code) {
-        bail!("豆包 requested risk-control verification ({code}: {msg}); try again in the browser or later");
-    }
-    bail!("豆包 error ({code}): {msg}");
 }
 
 fn parse_gateway_error(raw: &str) -> anyhow::Error {
-    let msg = serde_json::from_str::<Value>(raw)
-        .ok()
-        .and_then(|v| v["message"].as_str().map(str::to_string))
-        .unwrap_or_else(|| raw.to_string());
-    if msg.contains("710012000") || msg.contains("710012001") || msg.contains("user invalid") || msg.contains("login invalid") {
-        anyhow!("the 豆包 login expired; {}", crate::login::hint(Channel::Doubao))
-    } else {
-        anyhow!("豆包 gateway error: {msg}")
+    match serde_json::from_str::<Value>(raw) {
+        Ok(v) => response_error(error_code(&v), error_message(&v).or_else(|| v.as_str()), None),
+        Err(_) => response_error(None, Some(raw), None),
     }
+}
+
+fn http_error(status: StatusCode, raw: &str) -> anyhow::Error {
+    let body: Value = serde_json::from_str(raw).unwrap_or(Value::Null);
+    response_error(error_code(&body), error_message(&body), Some(status))
+}
+
+fn response_error(code: Option<i64>, msg: Option<&str>, status: Option<StatusCode>) -> anyhow::Error {
+    let msg = msg.map(str::trim).filter(|msg| !msg.is_empty());
+    // The gateway can wrap a business code as `ErrorX:code=…` in its message.
+    let code = code.or_else(|| {
+        let (_, rest) = msg?.split_once("ErrorX:code=")?;
+        let end = rest.find(|c: char| !c.is_ascii_digit()).unwrap_or(rest.len());
+        rest[..end].parse().ok()
+    });
+    let lower_msg = msg.unwrap_or_default().to_ascii_lowercase();
+    let (title, advice) = if code.is_some_and(|n| RISK_CONTROL_CODES.contains(&n)) {
+        ("需要风控验证", "请在浏览器中完成验证后再试。")
+    } else if code.is_some_and(|n| AUTH_EXPIRED_CODES.contains(&n))
+        || status == Some(StatusCode::UNAUTHORIZED)
+        || (code.is_none() && matches!(lower_msg.as_str(), "user invalid" | "login invalid"))
+    {
+        ("登录已失效", "请在 Pask 里重新登录豆包，或运行 `pask login doubao` 后再试。")
+    } else if status == Some(StatusCode::TOO_MANY_REQUESTS) {
+        ("请求过于频繁", "请稍后再试，避免连续重试。")
+    } else if ["rate limit", "rate_limit", "ratelimited", "too many requests"]
+        .iter()
+        .any(|phrase| lower_msg.contains(phrase))
+    {
+        ("请求受限", "无法判断是否是登录过期。请稍后再试；如果持续出现，可到豆包网页版确认会话是否正常。")
+    } else if status == Some(StatusCode::FORBIDDEN) {
+        ("拒绝了请求", "请在豆包网页版检查登录状态和是否需要验证。")
+    } else {
+        ("请求失败", "")
+    };
+
+    let mut details = Vec::new();
+    if let Some(status) = status {
+        details.push(format!("HTTP {}", status.as_u16()));
+    }
+    if let Some(code) = code {
+        details.push(format!("业务码 {code}"));
+    }
+    if let Some(msg) = msg {
+        details.push(msg.chars().take(200).collect());
+    }
+    let details = if details.is_empty() { String::new() } else { format!("（{}）", details.join("；")) };
+    anyhow!("豆包{title}{details}。{advice}")
 }
 
 #[cfg(test)]
@@ -718,18 +771,88 @@ mod tests {
             )
             .unwrap_err();
         let msg = format!("{err:#}");
-        assert!(msg.contains("login expired"));
+        assert!(msg.contains("登录已失效"));
+        assert!(msg.contains("业务码 710012000"));
         assert!(msg.contains("pask login doubao"));
 
         let mut turn2 = Turn::new(None, None);
         let err2 = turn2
             .feed(r#"{"code":710012001,"msg":"登录已过期，请重新登录","message":"login invalid"}"#, &mut |_| {})
             .unwrap_err();
-        assert!(format!("{err2:#}").contains("pask login doubao"));
+        assert!(err2.to_string().contains("业务码 710012001"));
+        assert!(err2.to_string().contains("pask login doubao"));
 
         let mut turn3 = Turn::new(None, None);
         let err3 = turn3.feed(r#"{"code":710022004,"msg":"verify required"}"#, &mut |_| {}).unwrap_err();
-        assert!(format!("{err3:#}").contains("risk-control verification"));
+        assert!(err3.to_string().contains("在浏览器中完成验证"));
+    }
+
+    #[test]
+    fn stream_rate_limit_without_code_does_not_claim_login_expired() {
+        let mut turn = Turn::new(None, None);
+        turn.feed("event: message", &mut |_| {}).unwrap();
+        let err = turn
+            .feed(
+                r#"data: {"event_type":2005,"event_data":"{\"message\":\"rate limited\"}"}"#,
+                &mut |_| panic!("an error is not a delta"),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("rate limited"), "{err}");
+        assert!(err.contains("无法判断是否是登录过期"), "{err}");
+        assert!(err.contains("稍后"), "{err}");
+        assert!(!err.contains("业务码 2005"), "{err}");
+    }
+
+    #[test]
+    fn known_business_codes_take_priority_over_rate_limited_text() {
+        for (frame, code, advice) in [
+            (
+                r#"data: {"event_type":2005,"event_data":"{\"code\":\"710022004\",\"message\":\"rate limited\"}"}"#,
+                "710022004",
+                "在浏览器中完成验证",
+            ),
+            (
+                r#"data: {"event_type":2005,"event_data":{"code":710012001,"msg":"login invalid"}}"#,
+                "710012001",
+                "pask login doubao",
+            ),
+            (
+                r#"data: {"code":"710022002","message":"verify required"}"#,
+                "710022002",
+                "在浏览器中完成验证",
+            ),
+            (
+                r#"data: {"event_type":2005,"code":123456,"event_data":"unexpected error"}"#,
+                "123456",
+                "unexpected error",
+            ),
+        ] {
+            let mut turn = Turn::new(None, None);
+            turn.feed("event: message", &mut |_| {}).unwrap();
+            let err = turn.feed(frame, &mut |_| {}).unwrap_err().to_string();
+            assert!(err.contains(&format!("业务码 {code}")), "{err}");
+            assert!(err.contains(advice), "{err}");
+        }
+    }
+
+    #[test]
+    fn completion_http_errors_distinguish_throttling_from_authentication() {
+        for (status, body, title, advice) in [
+            (StatusCode::TOO_MANY_REQUESTS, "", "请求过于频繁", "请稍后再试"),
+            (StatusCode::UNAUTHORIZED, "", "登录已失效", "pask login doubao"),
+            (StatusCode::FORBIDDEN, "", "拒绝了请求", "检查登录状态"),
+            (
+                StatusCode::FORBIDDEN,
+                r#"{"error_code":"710022004","message":"rate limited"}"#,
+                "需要风控验证",
+                "业务码 710022004",
+            ),
+        ] {
+            let err = http_error(status, body).to_string();
+            assert!(err.contains(&format!("HTTP {}", status.as_u16())), "{err}");
+            assert!(err.contains(title) && err.contains(advice), "{err}");
+        }
     }
 
     #[test]
