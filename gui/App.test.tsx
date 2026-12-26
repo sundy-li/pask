@@ -13,9 +13,9 @@ const ALL_CHANNELS = ["元宝", "秘塔", "智谱", "Kimi", "Kagi", "ChatGPT", "
 // The channels the streaming assertions below were written for.
 const PINNED_CHANNELS = ["元宝", "秘塔", "智谱"];
 
-// A channel pill in the top bar is the first occurrence of its label. Its text
-// is blue when selected (#4338ca in light, #c7d2fe in dark appearance) and muted
-// otherwise.
+// While the desktop sidebar is open, its channel pill is the first occurrence
+// of the channel's label. Its text is blue when selected (#4338ca in light,
+// #c7d2fe in dark appearance) and muted otherwise.
 function pillSelected(app: App, label: string): boolean {
   const color = app.spanStyle(`text:${label} >> nth=0`).color.toLowerCase();
   return color.startsWith("#4338ca") || color.startsWith("#c7d2fe");
@@ -43,7 +43,7 @@ async function pinChannels(app: App, wanted: string[]) {
 
 async function openPinned() {
   const app = await open(".", { width: 1280, height: 800 });
-  await app.waitFor("id:desktop-send");
+  await app.waitFor("id:desktop-send-btn");
   await pinChannels(app, PINNED_CHANNELS);
   return app;
 }
@@ -52,12 +52,16 @@ const hasText = (app: App, text: string) => app.texts().includes(text);
 
 test("renders channel selector and toggles solo/login/theme controls", async () => {
   const app = await open(".", { width: 1280, height: 800 });
-  await app.waitFor("id:desktop-send");
+  await app.waitFor("id:desktop-send-btn");
   const texts = app.texts();
   expect(texts).toContain("pask");
   for (const label of ALL_CHANNELS) expect(texts).toContain(label);
+  expect(app.count("id:desktop-starter")).toBe(4);
+  const input = app.layout("id:question-input")!;
+  const actions = app.layout("id:desktop-composer-actions")!;
+  expect(input.y + input.height).toBeLessThanOrEqual(actions.y);
 
-  // Toggle Solo mode using the composer button.
+  // Toggle Solo mode using the toolbar button
   await app.press("Solo >> nth=0");
   await app.waitFor("All Columns");
   await app.press("All Columns");
@@ -87,23 +91,27 @@ test("pins the channel selection regardless of the saved config", async () => {
 
 test("preserves answer column width on a narrow desktop", async () => {
   const app = await openPinned();
+  await app.type("id:question-input", "Rust quickselect");
+  await app.press("id:desktop-send-btn");
+  await app.waitFor("label:发送");
   await app.setViewport(740, 680);
+  await app.waitFor("id:desktop-sidebar", { state: "gone" });
   const area = app.layout("id:desktop-columns")!;
-  const composer = app.layout("id:desktop-composer")!;
-  const first = app.layout("id:desktop-answer-column >> nth=0")!;
   const lastColumn = "id:desktop-answer-column >> nth=2";
   const last = app.layout(lastColumn)!;
-  expect(first.width >= 230 && last.width >= 230).toBe(true);
-  expect(first.height > 0 && area.height > 0).toBe(true);
-  expect(last.x + last.width > area.x + area.width).toBe(true);
-  expect(composer.x >= area.x && composer.x + composer.width <= 740).toBe(true);
+  expect(last.width).toBeGreaterThanOrEqual(240);
+  expect(last.height).toBeGreaterThan(0);
+  expect(last.x + last.width).toBeGreaterThan(area.x + area.width);
 
-  await app.wheel("id:desktop-columns", { x: 300, y: 0 });
-  expect(app.layout(lastColumn)!.x < last.x).toBe(true);
+  await app.scroll("id:desktop-columns", 300);
+  expect(app.layout(lastColumn)!.x).toBeLessThan(last.x);
 
-  await app.press("id:desktop-sidebar-toggle");
-  await app.waitFor("id:desktop-sidebar", { state: "gone" });
-  expect(app.layout("id:desktop-columns")!.width > area.width).toBe(true);
+  // Narrow windows start with the sidebar hidden, but they can still open it.
+  await app.press("id:sidebar-toggle");
+  await app.waitFor("id:desktop-sidebar");
+  expect(app.layout("id:desktop-columns")!.width).toBeLessThan(area.width);
+  const composer = app.layout("id:desktop-composer")!;
+  expect(composer.x + composer.width).toBeLessThanOrEqual(740);
 });
 
 test("streams side-by-side answers, supports follow-up and new chat in mock mode", async () => {
@@ -111,39 +119,40 @@ test("streams side-by-side answers, supports follow-up and new chat in mock mode
 
   // Ask a question
   await app.type("id:question-input", "Rust quickselect");
-  await app.press("id:desktop-send");
+  await app.press("id:desktop-send-btn");
 
   // Wait for mock streaming answers to appear from the pinned channels
   await app.waitFor("元宝 · 回答", { timeout: 5000 });
   await app.waitFor("秘塔 · 搜索综合", { timeout: 5000 });
   await app.waitFor("智谱清言 · 解析", { timeout: 5000 });
-  await app.waitFor("id:desktop-recent-question");
-  await app.waitFor("label:Ask");
+  await app.waitFor("id:desktop-history-item");
+  await app.waitFor("label:发送", { timeout: 5000 });
   const area = app.layout("id:desktop-columns")!;
   const last = app.layout("id:desktop-answer-column >> nth=2")!;
   expect(last.x + last.width).toBeLessThanOrEqual(area.x + area.width);
 
-  // Send a follow-up question.
+  // Send a follow-up question
   await app.type("id:question-input", "时间复杂度");
-  await app.press("id:desktop-send");
+  await app.press("id:desktop-send-btn");
   await app.waitFor("（第 2 轮追问上下文已保持）", { timeout: 5000 });
-  await app.waitUntil(() => app.count("id:desktop-recent-question") === 2);
+  await app.waitUntil(() => hasText(app, "History (2)"));
 
-  // Reset conversation: every pinned column goes back to its Ready placeholder.
-  await app.waitFor("label:Ask");
+  // Reset conversation: every pinned column goes back to its Ready placeholder
+  await app.waitFor("label:发送", { timeout: 5000 });
   await app.press("id:desktop-new-chat");
+  await app.waitFor("id:desktop-welcome");
   for (const label of PINNED_CHANNELS) {
     await app.waitUntil(() => hasText(app, `${label} · Ready`));
   }
-  expect(app.count("id:desktop-recent-question")).toBe(2);
+  expect(app.count("id:desktop-history-item")).toBe(2);
 
-  // Reopening the sidebar keeps recent questions. Clicking one refills the draft.
-  await app.press("id:desktop-sidebar-toggle");
+  await app.press("id:sidebar-toggle");
   await app.waitFor("id:desktop-sidebar", { state: "gone" });
-  await app.press("id:desktop-sidebar-toggle");
+  await app.press("id:sidebar-toggle");
   await app.waitFor("id:desktop-sidebar");
-  await app.press("id:desktop-recent-question >> nth=0");
+  await app.press("id:desktop-history-item >> nth=0");
   expect(app.value("id:question-input")).toBe("时间复杂度");
+  expect(app.count("id:desktop-welcome")).toBe(1);
 });
 
 

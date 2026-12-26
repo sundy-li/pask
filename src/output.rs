@@ -1,8 +1,8 @@
 //! Renders answers in the format picked with `--output`.
 //!
 //! Channels report text as it arrives (`delta`) and the whole answer when they finish
-//! (`answer`). Each format decides what to print from those two calls; see the README
-//! section "Output formats" for the JSON event protocol.
+//! (`answer`). Each format decides what to print from those two calls; see
+//! `docs/cli-reference.md` section "Output formats" for the JSON event protocol.
 
 use std::io::Write;
 
