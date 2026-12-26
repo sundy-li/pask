@@ -43,7 +43,7 @@ async function pinChannels(app: App, wanted: string[]) {
 
 async function openPinned() {
   const app = await open(".", { width: 1280, height: 800 });
-  await app.waitFor("text:Ask");
+  await app.waitFor("id:desktop-send-btn");
   await pinChannels(app, PINNED_CHANNELS);
   return app;
 }
@@ -52,7 +52,7 @@ const hasText = (app: App, text: string) => app.texts().includes(text);
 
 test("renders channel selector and toggles solo/login/theme controls", async () => {
   const app = await open(".", { width: 1280, height: 800 });
-  await app.waitFor("text:Ask");
+  await app.waitFor("id:desktop-send-btn");
   const texts = app.texts();
   expect(texts).toContain("pask");
   for (const label of ALL_CHANNELS) expect(texts).toContain(label);
@@ -90,7 +90,7 @@ test("streams side-by-side answers, supports follow-up and new chat in mock mode
 
   // Ask a question
   await app.type("id:question-input", "Rust quickselect");
-  await app.press("text:Ask");
+  await app.press("id:desktop-send-btn");
 
   // Wait for mock streaming answers to appear from the pinned channels
   await app.waitFor("元宝 · 回答", { timeout: 5000 });
@@ -99,16 +99,16 @@ test("streams side-by-side answers, supports follow-up and new chat in mock mode
   await app.waitUntil(() => hasText(app, "History (1)"));
 
   // Wait for turn to finish (Stop -> Ask)
-  await app.waitFor("text:Ask", { timeout: 5000 });
+  await app.waitFor("↑", { timeout: 5000 });
 
   // Send a follow-up question
   await app.type("id:question-input", "时间复杂度");
-  await app.press("text:Ask");
+  await app.press("id:desktop-send-btn");
   await app.waitFor("（第 2 轮追问上下文已保持）", { timeout: 5000 });
   await app.waitUntil(() => hasText(app, "History (2)"));
 
   // Reset conversation: every pinned column goes back to its Ready placeholder
-  await app.waitFor("text:Ask", { timeout: 5000 });
+  await app.waitFor("↑", { timeout: 5000 });
   await app.press("New Chat");
   for (const label of PINNED_CHANNELS) {
     await app.waitUntil(() => hasText(app, `${label} · Ready`));
