@@ -2,146 +2,97 @@
 
 English | [简体中文](./README.zh-CN.md)
 
-pask asks several web AI search engines the same question at once and shows their answers side by side, as a multi-turn chat. It talks to each site's own web API over plain HTTP; no browser runs while you chat. Use it in the terminal as a TUI, or in the native GUI on desktop, Android, and the web.
+**pask** ("poor man's ask") asks several AI assistants the same question at once and shows their answers side by side, so you can compare them and pick the best one. It uses the free web versions of each AI, so you don't need a paid subscription or an API key.
 
-![pask in the TUI: 元宝, 秘塔, 智谱 and Kimi answering side by side](docs/screenshot.png)
+There is a **desktop / mobile app** with a graphical interface for macOS, Windows, Linux and Android, and a **command-line tool** for people who like the terminal.
 
-| Channel | Site | Web search | Login |
-|---|---|---|---|
-| `qq` | 元宝搜索 AI 模式, https://so.qq.com/ | yes | none |
-| `metaso` | 秘塔 AI 搜索, https://metaso.cn/ | yes | none for a few answers; `pask login metaso` for more |
-| `glm` | 智谱清言, https://chatglm.cn/ | yes | none for a few answers; `pask login glm` for more |
-| `kimi` | Kimi, https://www.kimi.com/ | yes | `pask login kimi` |
-| `kagi` | Kagi Quick Answer, follow-ups in Kagi Assistant | yes | `pask login kagi`, or a `kagi_session` cookie |
-| `gpt` | ChatGPT, https://chatgpt.com/ | when the model decides to | `pask login gpt` |
-| `gemini` | Gemini, https://gemini.google.com/ | when the model decides to | none (guests are blocked from some networks); `pask login gemini` |
-| `doubao` | 豆包, https://www.doubao.com/ | when the model decides to | `pask login doubao` |
+![pask app: 元宝, 秘塔 and 智谱 answering "解释一下 TCP 的三次握手" side by side](docs/gui-desktop.png)
 
-Without `-c` and without `channels` in the config file, pask asks `qq` and `metaso`.
+## Features
 
-## Install
+- **One question, many answers**: ask 元宝, 秘塔, 智谱, Kimi, 豆包, ChatGPT, Gemini and Kagi at the same time.
+- **Side-by-side comparison**: every AI gets its own column, and answers appear as they are written.
+- **Follow-up questions**: keep asking, and each AI remembers the conversation.
+- **No subscription or API key**: use the free accounts you already have. 元宝 works without any login, and 秘塔 and 智谱 answer a few questions as guests.
+- **Readable answers**: formatted text, tables and highlighted code; copy any answer with one click.
+- **Focus and history**: view a single answer full width, and revisit earlier questions.
+- **Pictures**: attach images to a question (answered by 豆包).
 
-### Cargo
+## Download
 
-```bash
-cargo install pask-cli        # from crates.io; puts the `pask` command in ~/.cargo/bin
-cargo install --path .        # from a checkout
-```
+Go to the [latest release on GitHub](https://github.com/sundy-li/pask/releases/latest) and download the file for your device. Most people want the **app**.
 
-Or build it with `cargo build --release` and run `./target/release/pask`.
+### App (graphical interface)
 
-With [`just`](https://github.com/casey/just) installed, `just` lists shortcuts for the common tasks: `just build`, `just test`, `just check`, `just gui-dev`, `just gui-test`, `just android`, `just web-build` and more.
-
-### Prebuilt binaries
-
-Download CLI and GUI artifacts from [GitHub Releases `v0.1.0`](https://github.com/sundy-li/pask/releases/tag/v0.1.0):
-
-| Platform | CLI | GUI |
+| Your device | Download this file | How to open it |
 |---|---|---|
-| macOS (Apple silicon) | [`pask-cli-macos-arm64.tar.gz`](https://github.com/sundy-li/pask/releases/download/v0.1.0/pask-cli-macos-arm64.tar.gz) | [`pask-gui-macos-universal.zip`](https://github.com/sundy-li/pask/releases/download/v0.1.0/pask-gui-macos-universal.zip) (Apple silicon + Intel) |
-| macOS (Intel) | [`pask-cli-macos-x64.tar.gz`](https://github.com/sundy-li/pask/releases/download/v0.1.0/pask-cli-macos-x64.tar.gz) | same universal GUI zip |
-| Windows x64 | [`pask-cli-windows-x64.zip`](https://github.com/sundy-li/pask/releases/download/v0.1.0/pask-cli-windows-x64.zip) | [`pask-gui-windows-x64.zip`](https://github.com/sundy-li/pask/releases/download/v0.1.0/pask-gui-windows-x64.zip) |
-| Linux x64 | [`pask-cli-linux-x64.tar.gz`](https://github.com/sundy-li/pask/releases/download/v0.1.0/pask-cli-linux-x64.tar.gz) | [`pask-gui-linux-x64.tar.gz`](https://github.com/sundy-li/pask/releases/download/v0.1.0/pask-gui-linux-x64.tar.gz) |
-| Android (arm64) | — | [`pask-gui-android-arm64.apk`](https://github.com/sundy-li/pask/releases/download/v0.1.0/pask-gui-android-arm64.apk) |
-| Web | — | [`pask-gui-web.tar.gz`](https://github.com/sundy-li/pask/releases/download/v0.1.0/pask-gui-web.tar.gz) (`site/` plus the Linux x64 `pask-web` server) |
+| macOS (Apple silicon **and** Intel) | [pask-gui-macos-universal.zip](https://github.com/sundy-li/pask/releases/latest/download/pask-gui-macos-universal.zip) | Double-click the zip, then open **Pask.app**. If macOS blocks it, right-click **Pask.app** and choose **Open**. |
+| Windows (64-bit) | [pask-gui-windows-x64.zip](https://github.com/sundy-li/pask/releases/latest/download/pask-gui-windows-x64.zip) | Right-click the zip → **Extract All**, then open **Pask.exe** in the **Pask** folder. |
+| Linux (64-bit) | [pask-gui-linux-x64.tar.gz](https://github.com/sundy-li/pask/releases/latest/download/pask-gui-linux-x64.tar.gz) | Extract the archive, then open **Pask** in the **Pask** folder (needs GTK 4). |
+| Android phone (most phones) | [pask-gui-android-arm64.apk](https://github.com/sundy-li/pask/releases/latest/download/pask-gui-android-arm64.apk) | Download it on the phone, tap the file, and allow the installation when asked. |
 
-Unpack a CLI archive and put `pask` (or `pask.exe`) on your `PATH`. The web archive's `pask-web` serves the static site and streams answers; see [Native GUI](#native-gui) and [`gui/README.md`](./gui/README.md).
+### Command-line tool (terminal)
 
-## Quick start
+| Your computer | Download this file | How to run it |
+|---|---|---|
+| macOS, Apple silicon (M1/M2/M3/M4) | [pask-cli-macos-arm64.tar.gz](https://github.com/sundy-li/pask/releases/latest/download/pask-cli-macos-arm64.tar.gz) | Extract it, open Terminal in the folder that contains `pask`, and run `./pask`. |
+| macOS, Intel | [pask-cli-macos-x64.tar.gz](https://github.com/sundy-li/pask/releases/latest/download/pask-cli-macos-x64.tar.gz) | Extract it, open Terminal in the folder that contains `pask`, and run `./pask`. |
+| Windows (64-bit) | [pask-cli-windows-x64.zip](https://github.com/sundy-li/pask/releases/latest/download/pask-cli-windows-x64.zip) | Extract it, open the folder that contains `pask.exe` in Windows Terminal or PowerShell, and run `.\pask.exe`. |
+| Linux (64-bit) | [pask-cli-linux-x64.tar.gz](https://github.com/sundy-li/pask/releases/latest/download/pask-cli-linux-x64.tar.gz) | Extract it, open a terminal in the folder that contains `pask`, and run `./pask`. |
 
-```bash
-pask                                        # TUI with an empty input box
-pask 'Rust 的所有权是什么'                     # TUI, first question already asked (same as -q '...')
-echo '解读一下 Rust 的 owner 机制' | pask      # the same, question from stdin
-pask -c glm,kimi 什么是 RAII                  # only these channels; several words are joined
-pask login kimi                             # log in once for a channel that needs it
-pask -o json -q '1+1=?' | jq -c 'select(.type == "answer")'   # one JSON event per line
-```
+Not sure which Mac you have? Open the Apple menu → **About This Mac**: "Chip Apple M…" means Apple silicon, "Processor Intel…" means Intel.
 
-Every channel gets each question at the same time. All questions in a run belong to the same conversation on every channel, so follow-ups like "举个例子" keep the context.
+## How to use the app
 
-`--image PATH` (repeatable) sends images with the first question. Only 豆包 takes images so far:
+![pask app welcome screen: choose AI assistants on the left and type a question at the bottom](docs/gui-desktop-welcome.png)
 
-```bash
-pask -c doubao --image photo.jpg -q 图片里是什么？
-```
+**Step 1. Open the app** as described in the download table.
 
-In the TUI or line mode, `/new` starts a new conversation, `/help` lists commands, and `/exit` or Ctrl-D quits. Full flags, line-mode behavior, JSON events, and `--resume` are in the [CLI / TUI reference](./docs/cli-reference.md).
+**Step 2. Log in to the AI assistants you want to use.** You can skip this at first: 元宝 needs no login, and 秘塔 and 智谱 work as guests for a few questions.
 
-## Logging in
+- **macOS, Windows, Linux:** click **Logins** at the bottom left. Click **Login** next to an assistant; a browser window opens where you log in as usual. When it is done, the status changes to **Logged in**.
+- **Android:** tap **☰** at the top left, then **账号登录**, then **登录** next to an assistant. Log in on the page that opens inside the app; it closes by itself when the login is saved.
 
-```bash
-pask login kimi                 # also: glm, metaso, kagi, gpt, gemini, doubao
-pask login glm --browser edge   # pick the browser: chrome, edge, chromium, ego (ego lite), or a path
-pask logout kimi                # forget the saved session
-```
+**Step 3. Ask a question and compare the answers.**
 
-`pask login <channel>` opens a Chrome, Edge, Chromium, or ego lite window on the site and waits while you log in there yourself. Once the site shows a login, pask saves the session in `~/.config/pask/sessions/<channel>.json` and closes the window. `pask logout <channel>` forgets that session. `qq` needs no login.
+1. Choose the assistants you want to ask under **渠道** on the left (on Android, tap **+ 渠道**).
+2. Type your question in the box at the bottom, for example `解释一下 TCP 的三次握手`, and press **Enter** (or tap send). You can also click one of the example questions.
+3. Each assistant answers in its own column. Read them side by side to compare.
+4. Click **Solo** on a column to read one answer full width, **Copy** to copy it, or **Retry** to ask again.
+5. Type a follow-up question to continue, or click **New Chat** (Android: **+ 新对话**) to start fresh.
 
-Cookie and localStorage details, browser-profile behavior, and per-channel limits are in the [CLI / TUI reference](./docs/cli-reference.md#logging-in).
+## How to use the command-line tool
 
-## Interactive TUI
-
-When stdout is a terminal, pask opens a TUI with one column per channel and an input box below for follow-ups. Answers stream into their columns as they arrive. Each column title shows the channel state and timing for the latest question.
-
-Highlights:
-
-- Enter sends the question; Shift-Enter, Alt-Enter, or Ctrl-J inserts a new line
-- Click a link to open it; drag to copy a selection; double-click an answer to copy its markdown
-- Tab / Shift-Tab or a click focuses a column; Ctrl-O shows only the focused channel
-- ↑ ↓ walks this run's questions; the mouse wheel, Shift-↑ ↓, and PgUp / PgDn scroll
-- Ctrl-C stops answers that are still coming, or quits when nothing is answering
-
-The full keybinding and readline tables, markdown rendering, and `NO_COLOR` behavior are in the [CLI / TUI reference](./docs/cli-reference.md#tui).
-
-## Native GUI
-
-A native GUI built with [Native Shell (NSH)](https://nsh.dev) lives in [`gui/`](./gui/). It reuses the same Rust channel clients and login sessions as the CLI/TUI, and shows selected channels side by side with streaming Markdown, multi-turn follow-ups, solo mode, history, theme switching, and a login manager.
-
-- **Desktop** (macOS, Windows, Linux): `cd gui && nsh run`
-- **Android**: install [`pask-gui-android-arm64.apk`](https://github.com/sundy-li/pask/releases/download/v0.1.0/pask-gui-android-arm64.apk), or build with `just android`
-- **Web**: the [v0.1.0 web archive](https://github.com/sundy-li/pask/releases/download/v0.1.0/pask-gui-web.tar.gz) contains the static site and `pask-web`. The browser talks to `pask-web` on the same origin; answers stream over SSE (`POST /api/ask/stream`):
+**Step 1. Log in** (optional for 元宝, 秘塔 and 智谱, see above):
 
 ```bash
-tar -xzf pask-gui-web.tar.gz
-./pask-gui-web/pask-web --dir pask-gui-web/site --port 8787
-# open http://127.0.0.1:8787/
+./pask login kimi
 ```
 
-From a checkout:
+A browser window opens. Log in there, and pask saves the login for next time. Other assistants: `glm`, `metaso`, `doubao`, `gpt`, `gemini`, `kagi`. For ChatGPT (`gpt`) and Gemini (`gemini`), press Enter in the terminal after logging in.
+
+**Step 2. Ask a question:**
 
 ```bash
-cd gui
-nsh package --target web
-cargo build --release -p pask-gui --bin pask-web
-../target/release/pask-web --dir .nsh/out/Pask --port 8787
+./pask '解释一下 TCP 的三次握手'
 ```
 
-See [`gui/README.md`](./gui/README.md) for packaging, tests, platform notes, and why the web build needs `pask-web`.
+The answers appear side by side, one column per assistant. To choose which assistants to ask:
 
-## Config file
-
-pask reads `~/.config/pask/config.toml` (or `$PASK_CONFIG` / `--config`). Every key is optional. A minimal example:
-
-```toml
-# Channels asked when -c is not given.
-channels = ["qq", "metaso", "glm", "kimi"]
-
-[gpt]
-temporary = true
-
-[gemini]
-temporary = true
+```bash
+./pask -c qq,metaso,glm '解释一下 TCP 的三次握手'
 ```
 
-The full `config.toml` reference, including cookies, browser path, TUI theme, and the `~/.config/pask/` layout, is in the [CLI / TUI reference](./docs/cli-reference.md#config-file).
+(`qq` is 元宝, `metaso` is 秘塔, `glm` is 智谱, `doubao` is 豆包, `gpt` is ChatGPT.)
 
-## Documentation
+**Step 3. Follow up or quit:** type your next question in the box at the bottom and press Enter. Type `/exit` or press Ctrl-D to quit.
 
-- [CLI / TUI reference](./docs/cli-reference.md) — flags, TUI keys, login cookies, `config.toml`, NDJSON events, `--resume`, limits
-- [Channel protocols](./docs/channel-protocols.md) — browser-captured web APIs, plus DeepSeek and Google AI Mode notes
-- [GUI README](./gui/README.md) — desktop, Android, and web (`pask-web` SSE streaming)
+![pask command-line tool: 元宝, 秘塔, 智谱 and Kimi answering side by side](docs/screenshot.png)
+
+On Windows, type `.\pask.exe` instead of `./pask`.
 
 ## License
 
 Licensed under either of [Apache License, Version 2.0](LICENSE-APACHE) or [MIT license](LICENSE-MIT) at your option.
+
+Want to build from source or contribute? See the [Development Guide](docs/development.md).
